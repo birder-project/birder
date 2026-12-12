@@ -56,6 +56,6 @@ Find incorrect data directory classes
 
 ## Detection Annotations
 
-`labelme --labels ../birder/data/detection_data/classes.txt --nodata --output ../birder/data/detection_data/training_annotations --flags unknown ../birder/data/detection_data/training`
+`labelme --labels ../birder/data/detection_data/classes.txt --nodata --output ../birder/data/detection_data/training_annotations --flags unknown --labelflags '{".*": [crowd]}' ../birder/data/detection_data/training`
 
-`labelme --labels ../birder/data/detection_data/classes.txt --nodata --output ../birder/data/detection_data/validation_annotations --flags unknown ../birder/data/detection_data/validation`
+`labelme --labels ../birder/data/detection_data/classes.txt --nodata --output ../birder/data/detection_data/validation_annotations --flags unknown --labelflags '{".*": [crowd]}' ../birder/data/detection_data/validation`

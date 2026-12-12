@@ -147,7 +147,8 @@ class HierarchicalImageFolder(DatasetFolder):
     ) -> None:
         self.separator = separator
         self._class_to_idx = class_to_idx
-        if extensions is None:
+        self._user_is_valid_file = is_valid_file
+        if extensions is None and is_valid_file is None:
             extensions = IMG_EXTENSIONS
 
         self.extensions = extensions
@@ -167,13 +168,16 @@ class HierarchicalImageFolder(DatasetFolder):
         extensions: Optional[tuple[str, ...]] = None,
         is_valid_file: Optional[Callable[[str], bool]] = None,
     ) -> bool:
+        if is_valid_file is None:
+            is_valid_file = self._user_is_valid_file
+
         if is_valid_file is not None:
             return is_valid_file(file_path)
 
         if extensions is None:
             extensions = self.extensions
 
-        return file_path.lower().endswith(extensions)
+        return file_path.lower().endswith(extensions)  # type: ignore[arg-type]
 
     def find_classes(self, directory: str) -> tuple[list[str], dict[str, int]]:
         if self._class_to_idx is not None:

@@ -282,7 +282,7 @@ class DINOLoss(nn.Module):
     def reduce_center_update(self, teacher_output: torch.Tensor) -> None:
         self.updated = False
         self.len_teacher_output = len(teacher_output)
-        self.async_batch_center = torch.sum(teacher_output, dim=0, keepdim=True)
+        self.async_batch_center = torch.sum(teacher_output, dim=0, keepdim=True, dtype=torch.float32)
         if training_utils.is_dist_available_and_initialized() is True:
             self.reduce_handle = dist.all_reduce(self.async_batch_center, async_op=True)
 
@@ -294,7 +294,7 @@ class DINOLoss(nn.Module):
                 self.reduce_handle.wait()
 
             _t = self.async_batch_center / (self.len_teacher_output * world_size)  # type: ignore[operator]
-            self.center = self.center * self.center_momentum + _t * (1 - self.center_momentum)
+            self.center = self.center.float() * self.center_momentum + _t * (1 - self.center_momentum)
             self.updated = True
 
 
@@ -382,7 +382,7 @@ class iBOTPatchLoss(nn.Module):
     def reduce_center_update(self, teacher_patch_tokens: torch.Tensor) -> None:
         self.updated = False
         self.len_teacher_patch_tokens = len(teacher_patch_tokens)
-        self.async_batch_center = torch.sum(teacher_patch_tokens.mean(1), dim=0, keepdim=True)
+        self.async_batch_center = torch.sum(teacher_patch_tokens.mean(1, dtype=torch.float32), dim=0, keepdim=True)
         if training_utils.is_dist_available_and_initialized() is True:
             self.reduce_handle = dist.all_reduce(self.async_batch_center, async_op=True)
 
@@ -394,7 +394,7 @@ class iBOTPatchLoss(nn.Module):
                 self.reduce_handle.wait()
 
             _t = self.async_batch_center / (self.len_teacher_patch_tokens * world_size)  # type: ignore[operator]
-            self.center = self.center * self.center_momentum + _t * (1 - self.center_momentum)
+            self.center = self.center.float() * self.center_momentum + _t * (1 - self.center_momentum)
             self.updated = True
 
 
@@ -450,8 +450,14 @@ class DINOv2Student(SSLBaseNet):
         head_bottleneck_dim: int = self.config["head_bottleneck_dim"]
         ibot_separate_head: bool = self.config["ibot_separate_head"]
         ibot_out_dim: Optional[int] = self.config.get("ibot_out_dim", dino_out_dim)
+        image_embedding_norm: bool = self.config.get("image_embedding_norm", False)
 
         assert ibot_separate_head is True or self.backbone.feature_dim == self.backbone.embedding_size
+
+        if image_embedding_norm is True:
+            self.image_embedding_norm = nn.LayerNorm(self.backbone.embedding_size, eps=1e-6, elementwise_affine=False)
+        else:
+            self.image_embedding_norm = nn.Identity()
 
         self.dino_head = DINOHead(
             self.backbone.embedding_size,
@@ -516,7 +522,7 @@ class DINOv2Student(SSLBaseNet):
 
         global_features = global_out["features"]
         global_features = global_features.flatten(2).transpose(1, 2)
-        global_embedding = global_out["embedding"]
+        global_embedding = self.image_embedding_norm(global_out["embedding"])
 
         moe_training_output: Optional[MoETrainingOutputType] = None
         if "moe_training_output" in global_out:
@@ -532,7 +538,7 @@ class DINOv2Student(SSLBaseNet):
         else:
             local_features = self.backbone.forward_features(local_crops)
 
-        local_embedding = self.backbone.embedding_from_features(local_features)
+        local_embedding = self.image_embedding_norm(self.backbone.embedding_from_features(local_features))
 
         global_embedding_after_head = self.dino_head(global_embedding)
         local_embedding_after_head = self.dino_head(local_embedding)
@@ -579,8 +585,14 @@ class DINOv2Teacher(SSLBaseNet):
         head_bottleneck_dim: int = self.config["head_bottleneck_dim"]
         ibot_separate_head: bool = self.config["ibot_separate_head"]
         ibot_out_dim: Optional[int] = self.config.get("ibot_out_dim", dino_out_dim)
+        image_embedding_norm: bool = self.config.get("image_embedding_norm", False)
 
         assert ibot_separate_head is True or self.backbone.feature_dim == self.backbone.embedding_size
+
+        if image_embedding_norm is True:
+            self.image_embedding_norm = nn.LayerNorm(self.backbone.embedding_size, eps=1e-6, elementwise_affine=False)
+        else:
+            self.image_embedding_norm = nn.Identity()
 
         self.dino_head = DINOHead(
             self.backbone.embedding_size,
@@ -625,7 +637,7 @@ class DINOv2Teacher(SSLBaseNet):
             features = F.interpolate(features, size=target_feature_size, mode="bilinear", align_corners=False)
 
         features = features.flatten(2).transpose(1, 2)
-        embedding = out["embedding"]
+        embedding = self.image_embedding_norm(out["embedding"])
 
         embedding = embedding.chunk(n_crops)
         # NOTE: These are chunked and cat'd in reverse so A is matched to B in the global crops dino loss

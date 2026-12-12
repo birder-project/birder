@@ -13,6 +13,7 @@ Changes from original:
 
 import argparse
 import copy
+import itertools
 import logging
 import math
 import sys
@@ -33,10 +34,12 @@ import torch.amp
 import torchinfo
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
+from torchvision.datasets.folder import IMG_EXTENSIONS
 from tqdm import tqdm
 
 from birder.common import cli
 from birder.common import fs_ops
+from birder.common import fsdp_utils
 from birder.common import training_cli
 from birder.common import training_utils
 from birder.common.lib import format_duration
@@ -143,6 +146,14 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     for p in ema_backbone.parameters():
         p.requires_grad_(False)
 
+    # Same seed on all ranks keeps the EMA replicas identical (on identical device types),
+    # the resume epoch offset gives each resumed session a fresh rounding stream
+    ema_stochastic_rounding = args.no_ema_stochastic_rounding is False
+    ema_generator: Optional[torch.Generator] = None
+    if ema_stochastic_rounding is True:
+        ema_seed = (args.seed or 0) + (args.resume_epoch or 0)
+        ema_generator = torch.Generator(device=device).manual_seed(ema_seed)
+
     if args.fast_matmul is True or args.amp is True:
         torch.set_float32_matmul_precision("high")
 
@@ -210,7 +221,9 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             if args.wds_size is not None:
                 dataset_size = args.wds_size
         else:
-            wds_path, dataset_size = prepare_wds_args(args.data_path[0], args.wds_size, device)
+            wds_path, dataset_size = prepare_wds_args(
+                args.data_path[0], args.wds_size, device, select_suffix=IMG_EXTENSIONS
+            )
 
         training_dataset = make_wds_dataset(
             wds_path,
@@ -334,7 +347,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         layer_decay=args.layer_decay,
         layer_decay_min_scale=args.layer_decay_min_scale,
         layer_decay_no_opt_scale=args.layer_decay_no_opt_scale,
-        bias_lr=args.bias_lr,
+        bias_lr=training_utils.scale_optional_lr(args, args.bias_lr),
         custom_layer_lr_scale=args.custom_layer_lr_scale,
     )
 
@@ -411,6 +424,9 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         no_sync_cm = net.no_sync
         net_without_ddp = net.module
 
+        # The EMA backbone is not wrapped by DDP, start all ranks from rank 0's copy
+        fsdp_utils.sync_module_states(ema_backbone)
+
     model_to_save = net_without_ddp
     if args.compile is True and hasattr(model_to_save, "_orig_mod") is True:
         model_to_save = model_to_save._orig_mod
@@ -466,7 +482,6 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
 
             def update_moe_expert_biases(expert_loads: torch.Tensor) -> None:
                 moe_model.update_moe_expert_biases(expert_loads)
-                ema_backbone.update_moe_expert_biases(expert_loads)
 
     return_moe_training_output = moe_spec is not None and moe_spec.requires_training_output is True
 
@@ -478,6 +493,8 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         if naflex_batch_processor is not None:
             naflex_batch_processor.set_epoch(begin_epoch)
 
+        # Continue the sampler stream from where the previous run stopped (per rank)
+        train_sampler.set_start_sample((begin_epoch - 1) * epoch_num_batches * batch_size)
         train_iter = iter(training_loader)
 
     running_loss = training_utils.SmoothedValue(window_size=64)
@@ -498,7 +515,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         if running_moe_aux_loss is not None:
             running_moe_aux_loss.clear()
 
-        if args.distributed is True or virtual_epoch_mode is True:
+        if virtual_epoch_mode is False:
             train_sampler.set_epoch(epoch)
 
         progress = tqdm(
@@ -590,12 +607,13 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             if optimizer_update is True:
                 global_iter = ((epoch - 1) * epoch_num_batches) + i
                 m = 0.0 if global_iter < ema_warmup_iters else 0.9999
-                with torch.no_grad():
-                    torch._foreach_lerp_(
-                        list(ema_backbone.parameters()),
-                        list(net_without_ddp.backbone.parameters()),
-                        weight=1 - m,
-                    )
+                training_utils.ema_update_(
+                    list(itertools.chain(ema_backbone.parameters(), ema_backbone.buffers())),
+                    list(itertools.chain(net_without_ddp.backbone.parameters(), net_without_ddp.backbone.buffers())),
+                    m,
+                    stochastic_rounding=ema_stochastic_rounding,
+                    generator=ema_generator,
+                )
 
             # Statistics
             running_loss.update(nepa_loss.detach())
@@ -787,6 +805,12 @@ def get_args_parser() -> argparse.ArgumentParser:
         default=False,
         action="store_true",
         help="remove register tokens from backbone features before NEPA loss",
+    )
+    parser.add_argument(
+        "--no-ema-stochastic-rounding",
+        default=False,
+        action="store_true",
+        help="disable stochastic rounding of bfloat16 EMA updates (updates below bfloat16 resolution are lost)",
     )
     group = parser.add_argument_group("Loss parameters")
     group.add_argument(

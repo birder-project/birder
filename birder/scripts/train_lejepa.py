@@ -27,6 +27,7 @@ import torch.amp
 import torchinfo
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
+from torchvision.datasets.folder import IMG_EXTENSIONS
 from tqdm import tqdm
 
 from birder.common import cli
@@ -169,7 +170,9 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             if args.wds_size is not None:
                 dataset_size = args.wds_size
         else:
-            wds_path, dataset_size = prepare_wds_args(args.data_path[0], args.wds_size, device)
+            wds_path, dataset_size = prepare_wds_args(
+                args.data_path[0], args.wds_size, device, select_suffix=IMG_EXTENSIONS
+            )
 
         training_dataset = make_wds_dataset(
             wds_path,
@@ -279,7 +282,12 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     backbone = registry.net_factory(args.network, 0, sample_shape[1], config=args.model_config, size=args.size)
     if args.backbone_epoch is not None:
         backbone, _ = fs_ops.load_simple_checkpoint(
-            device, backbone, backbone_name, epoch=args.backbone_epoch, strict=not args.non_strict_weights
+            device,
+            backbone,
+            backbone_name,
+            epoch=args.backbone_epoch,
+            strict=not args.non_strict_weights,
+            load_states=False,
         )
 
     backbone.set_dynamic_size()
@@ -345,7 +353,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         backbone_layer_decay=args.backbone_layer_decay,
         layer_decay_min_scale=args.layer_decay_min_scale,
         layer_decay_no_opt_scale=args.layer_decay_no_opt_scale,
-        bias_lr=args.bias_lr,
+        bias_lr=training_utils.scale_optional_lr(args, args.bias_lr),
         custom_layer_lr_scale=args.custom_layer_lr_scale,
     )
 
@@ -477,6 +485,8 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     # Training loop
     #
     if virtual_epoch_mode is True:
+        # Continue the sampler stream from where the previous run stopped (per rank)
+        train_sampler.set_start_sample((begin_epoch - 1) * epoch_num_batches * batch_size)
         train_iter = iter(training_loader)
 
     running_loss = training_utils.SmoothedValue(window_size=64)
@@ -498,7 +508,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         if running_moe_aux_loss is not None:
             running_moe_aux_loss.clear()
 
-        if args.distributed is True or virtual_epoch_mode is True:
+        if virtual_epoch_mode is False:
             train_sampler.set_epoch(epoch)
 
         progress = tqdm(

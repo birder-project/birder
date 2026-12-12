@@ -18,10 +18,10 @@ logger = logging.getLogger(__name__)
 
 
 def _create_annotation(
-    points: tuple[tuple[float, float], tuple[float, float]], label: int, image_id: int, annotation_id: int
+    points: tuple[tuple[float, float], tuple[float, float]], label: int, image_id: int, annotation_id: int, crowd: bool
 ) -> dict[str, Any]:
     annotation: dict[str, Any] = {}
-    annotation["iscrowd"] = 0
+    annotation["iscrowd"] = int(crowd)
     annotation["image_id"] = image_id
 
     # Bounding box in (x, y, w, h) format
@@ -32,6 +32,7 @@ def _create_annotation(
     w = abs(x0 - x1)
     h = abs(y0 - y1)
     annotation["bbox"] = [x, y, w, h]
+    annotation["area"] = w * h
     annotation["category_id"] = label
     annotation["id"] = annotation_id
 
@@ -59,7 +60,7 @@ def labelme_to_coco(args: argparse.Namespace) -> None:
 
     image_list = []
     annotation_list = []
-    annotation_id = 0
+    annotation_id = 1  # pycocotools treats annotation id 0 as unmatched
     for idx, json_path in tqdm(enumerate(fs_ops.file_iter(args.data_path, extensions=[".json"])), leave=False):
         with open(json_path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -99,7 +100,8 @@ def labelme_to_coco(args: argparse.Namespace) -> None:
                 raise SystemExit(1)
 
             points = shapes["points"]
-            annotation_list.append(_create_annotation(points, class_to_idx[label], idx, annotation_id))
+            crowd = (shapes.get("flags") or {}).get("crowd", False)  # LabelMe may save "flags": null
+            annotation_list.append(_create_annotation(points, class_to_idx[label], idx, annotation_id, crowd))
             annotation_id += 1
 
     # Create categories

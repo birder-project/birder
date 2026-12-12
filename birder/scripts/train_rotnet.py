@@ -23,6 +23,7 @@ import torch.amp
 import torchinfo
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
+from torchvision.datasets.folder import IMG_EXTENSIONS
 from torchvision.transforms.v2 import functional as TF
 from tqdm import tqdm
 
@@ -141,7 +142,9 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             if args.wds_size is not None:
                 dataset_size = args.wds_size
         else:
-            wds_path, dataset_size = prepare_wds_args(args.data_path[0], args.wds_size, device)
+            wds_path, dataset_size = prepare_wds_args(
+                args.data_path[0], args.wds_size, device, select_suffix=IMG_EXTENSIONS
+            )
 
         training_dataset = make_wds_dataset(
             wds_path,
@@ -308,7 +311,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         layer_decay=args.layer_decay,
         layer_decay_min_scale=args.layer_decay_min_scale,
         layer_decay_no_opt_scale=args.layer_decay_no_opt_scale,
-        bias_lr=args.bias_lr,
+        bias_lr=training_utils.scale_optional_lr(args, args.bias_lr),
         custom_layer_lr_scale=args.custom_layer_lr_scale,
     )
 
@@ -437,6 +440,8 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     # Training loop
     #
     if virtual_epoch_mode is True:
+        # Continue the sampler stream from where the previous run stopped (per rank)
+        train_sampler.set_start_sample((begin_epoch - 1) * epoch_num_batches * batch_size)
         train_iter = iter(training_loader)
 
     running_loss = training_utils.SmoothedValue(window_size=64)
@@ -458,7 +463,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
 
         train_accuracy.clear()
 
-        if args.distributed is True or virtual_epoch_mode is True:
+        if virtual_epoch_mode is False:
             train_sampler.set_epoch(epoch)
 
         progress = tqdm(
@@ -755,6 +760,12 @@ def validate_args(args: argparse.Namespace) -> None:
 
     if 0.0 >= args.rotation_prob or args.rotation_prob > 1.0:
         raise cli.ValidationError("--rotation-prob must be between 0.0 and 1.0")
+
+    # Rotations keep the H x W canvas, so on a rectangular input a 90 or 270 degree rotation crops the
+    # corners and adds zero bands at the sides, revealing the rotation without learning from the content
+    if args.size is not None and args.size[0] != args.size[1]:
+        raise cli.ValidationError(f"--size must be square, 90 degree rotations require it, got {args.size}")
+
     if args.freeze_stages is not None and registry.exists(args.network, net_type=DetectorBackbone) is False:
         raise cli.ValidationError(
             "--freeze-stages only supported on detector backbone type networks, "

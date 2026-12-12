@@ -78,7 +78,8 @@ class DINOLoss(nn.Module):
 
     @torch.no_grad()  # type: ignore[untyped-decorator]
     def update_center(self, teacher_output: torch.Tensor) -> None:
-        batch_center = torch.sum(teacher_output, dim=0, keepdim=True)
+        # Center statistics are kept in float32, low precision EMA updates round away
+        batch_center = torch.sum(teacher_output, dim=0, keepdim=True, dtype=torch.float32)
         if training_utils.is_dist_available_and_initialized() is False:
             batch_center = batch_center / len(teacher_output)
         else:
@@ -86,7 +87,7 @@ class DINOLoss(nn.Module):
             batch_center = batch_center / (len(teacher_output) * dist.get_world_size())
 
         # EMA update
-        self.center = self.center * self.center_momentum + batch_center * (1 - self.center_momentum)
+        self.center = self.center.float() * self.center_momentum + batch_center * (1 - self.center_momentum)
 
 
 class DINOHead(nn.Module):
@@ -197,7 +198,7 @@ class DINO_v1(SSLBaseNet):
         )
 
         start_idx = 0
-        output = torch.empty(0).to(xs[0].device)
+        outputs: list[torch.Tensor] = []
         moe_training_output: Optional[MoETrainingOutputType] = None
         for end_idx in idx_crops:
             out, group_moe_training_output = self._backbone_embedding(
@@ -211,10 +212,10 @@ class DINO_v1(SSLBaseNet):
                 )
 
             # Accumulate outputs
-            output = torch.concat((output, out), dim=0)
+            outputs.append(out)
             start_idx = end_idx
 
-        output = self.head(output)
+        output = self.head(torch.concat(outputs, dim=0))
         if moe_training_output is not None:
             return (output, moe_training_output)
 

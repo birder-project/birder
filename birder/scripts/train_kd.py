@@ -148,9 +148,6 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
 
     logger.info(f"Using size={args.size}")
 
-    if args.use_fake_data is True:
-        class_to_idx = {str(i): i for i in range(10)}
-
     num_outputs = len(class_to_idx)
     batch_size: int = args.batch_size
     grad_accum_steps: int = args.grad_accum_steps
@@ -236,8 +233,12 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
 
     if args.use_fake_data is True:
         logger.warning("Using fake data")
-        training_dataset = FakeData(10000, (args.channels, *args.size), num_classes=10, transform=training_transform)
-        validation_dataset = FakeData(1000, (args.channels, *args.size), num_classes=10, transform=val_transform)
+        training_dataset = FakeData(
+            10000, (args.channels, *args.size), num_classes=num_outputs, transform=training_transform
+        )
+        validation_dataset = FakeData(
+            1000, (args.channels, *args.size), num_classes=num_outputs, transform=val_transform, random_offset=10000
+        )
 
     elif args.wds is True:
         if overrides.wds_image_decoder is not None:
@@ -359,6 +360,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             world_size=args.world_size,
             pin_memory=args.pin_memory,
             persistent_workers=args.persistent_workers,
+            exact=True,
         )
 
     else:
@@ -528,7 +530,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         layer_decay=args.layer_decay,
         layer_decay_min_scale=args.layer_decay_min_scale,
         layer_decay_no_opt_scale=args.layer_decay_no_opt_scale,
-        bias_lr=args.bias_lr,
+        bias_lr=training_utils.scale_optional_lr(args, args.bias_lr),
         custom_layer_lr_scale=args.custom_layer_lr_scale,
     )
     if embedding_projection is not None:
@@ -539,7 +541,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             norm_weight_decay=args.norm_wd,
             custom_keys_weight_decay=custom_keys_weight_decay,
             custom_layer_weight_decay=args.custom_layer_wd,
-            bias_lr=args.bias_lr,
+            bias_lr=training_utils.scale_optional_lr(args, args.bias_lr),
             custom_layer_lr_scale=args.custom_layer_lr_scale,
         )
         parameters.extend(projection_parameters)
@@ -580,6 +582,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     # Load states
     if args.load_states is True:
         optimizer.load_state_dict(training_states.optimizer_state)
+        training_utils.reset_optimizer_states(optimizer, student, training_states.resized_param_names)
         scheduler.load_state_dict(training_states.scheduler_state)
         if scaler is not None:
             scaler.load_state_dict(training_states.scaler_state)
@@ -776,6 +779,8 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         if naflex_batch_processor is not None:
             naflex_batch_processor.set_epoch(begin_epoch)
 
+        # Continue the sampler stream from where the previous run stopped (per rank)
+        train_sampler.set_start_sample((begin_epoch - 1) * epoch_num_batches * batch_size)
         train_iter = iter(training_loader)
 
     top_k = args.top_k
@@ -784,14 +789,14 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     if moe_spec is not None and moe_spec.has_auxiliary_loss is True:
         running_moe_aux_loss = training_utils.SmoothedValue(window_size=64)
 
-    running_val_loss = training_utils.SmoothedValue()
+    running_val_loss = training_utils.SmoothedValue(window_size=1)
     train_accuracy = training_utils.SmoothedValue(window_size=64)
-    val_accuracy = training_utils.SmoothedValue()
+    val_accuracy = training_utils.SmoothedValue(window_size=1)
     train_topk: Optional[training_utils.SmoothedValue] = None
     val_topk: Optional[training_utils.SmoothedValue] = None
     if top_k is not None:
         train_topk = training_utils.SmoothedValue(window_size=64)
-        val_topk = training_utils.SmoothedValue()
+        val_topk = training_utils.SmoothedValue(window_size=1)
 
     logger.info(f"Starting training with learning rate of {last_lr}")
     for epoch in range(begin_epoch, args.stop_epoch):
@@ -816,7 +821,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         if val_topk is not None:
             val_topk.clear()
 
-        if args.distributed is True or virtual_epoch_mode is True:
+        if virtual_epoch_mode is False:
             train_sampler.set_epoch(epoch)
 
         progress = tqdm(
@@ -964,7 +969,6 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
                 if step_update is True:
                     scheduler.step()
 
-            if optimizer_update is True:
                 optimizer_step += 1
 
             # Exponential moving average
@@ -975,7 +979,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
                     model_ema.n_averaged.fill_(0)
 
             # Statistics
-            running_loss.update(student_loss.detach())
+            running_loss.update(student_loss.detach(), n=outputs.size(0))
             if running_moe_aux_loss is not None:
                 running_moe_aux_loss.update(moe_aux_loss.detach())
 
@@ -983,11 +987,11 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
                 targets = targets.argmax(dim=1)
 
             if train_topk is None:
-                train_accuracy.update(training_utils.accuracy(targets, outputs.detach()))
+                train_accuracy.update(training_utils.accuracy(targets, outputs.detach()), n=outputs.size(0))
             else:
                 topk_values = training_utils.topk_accuracy(targets, outputs.detach(), topk=(1, top_k))
-                train_accuracy.update(topk_values[0])
-                train_topk.update(topk_values[1])
+                train_accuracy.update(topk_values[0], n=outputs.size(0))
+                train_topk.update(topk_values[1], n=outputs.size(0))
 
             # Write statistics
             if (i + 1) % args.log_interval == 0 or i == last_batch_idx:
@@ -1109,7 +1113,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
                     val_loss = criterion(outputs, targets)
 
                 # Statistics
-                running_val_loss.update(val_loss.detach())
+                running_val_loss.update(val_loss.detach(), n=outputs.size(0))
                 if val_topk is None:
                     val_accuracy.update(training_utils.accuracy(targets, outputs), n=outputs.size(0))
                 else:
@@ -1118,7 +1122,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
                     val_topk.update(topk_values[1], n=outputs.size(0))
 
                 # Update progress bar
-                progress.update(n=batch_size * args.world_size)
+                progress.update(n=outputs.size(0) * args.world_size)
 
         time_now = time.time()
         rate = len(validation_dataset) / (time_now - epoch_start)
@@ -1365,6 +1369,12 @@ def validate_args(args: argparse.Namespace) -> None:
 
     if args.type == "embedding" and (args.pts is True or args.pt2 is True):
         raise cli.ValidationError("--type embedding does not support --pts or --pt2 teachers")
+    if get_network_name(args.teacher, tag=args.teacher_tag) == get_network_name(args.student, tag=args.student_tag):
+        raise cli.ValidationError("--student and --student-tag must differ from the teacher, set a --student-tag")
+    if args.wds_extra_shuffle is True and (args.mixup_alpha is not None or args.cutmix is True):
+        raise cli.ValidationError("--wds-extra-shuffle cannot be used with --mixup-alpha or --cutmix")
+    if args.type == "embedding" and args.freeze_body is True and args.unfreeze_features is False:
+        raise cli.ValidationError("--type embedding with --freeze-body requires --unfreeze-features")
 
     if args.smoothing_alpha < 0 or args.smoothing_alpha >= 0.5:
         raise cli.ValidationError(f"--smoothing-alpha must be in range of [0, 0.5), got {args.smoothing_alpha}")

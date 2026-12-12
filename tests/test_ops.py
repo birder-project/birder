@@ -655,7 +655,7 @@ class TestSWAttentionOp(unittest.TestCase):
                 self.assertTrue(torch.isfinite(v_local).all().item())
                 self.assertTrue(torch.isfinite(output).all().item())
 
-    def test_qk_fallback_matches_reference(self) -> None:  # pylint: disable=too-many-locals
+    def test_qk_fallback_matches_reference(self) -> None:
         device = torch.device("cpu")
         batch_size, num_heads, head_dim = 1, 2, 5
         height, width = 3, 4
@@ -773,7 +773,7 @@ class TestSWAttentionOp(unittest.TestCase):
             torch.testing.assert_close(gradient, reference_gradient, rtol=1e-10, atol=1e-12)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA not available")
-    def test_cuda_autocast_dtype_and_gradients(self) -> None:  # pylint: disable=too-many-locals
+    def test_cuda_autocast_dtype_and_gradients(self) -> None:
         device = torch.device("cuda")
         set_swattention_num_threads(32)
         swattention_qk = SWAttention_QK_RPB()
@@ -998,7 +998,7 @@ class TestSWAttentionOp(unittest.TestCase):
             torch.testing.assert_close(kernel_gradient, fallback_gradient, rtol=1e-6, atol=1e-7)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA not available")
-    def test_av_kernel_matches_fallback(self) -> None:  # pylint: disable=too-many-locals
+    def test_av_kernel_matches_fallback(self) -> None:
         device = torch.device("cuda")
         set_swattention_num_threads(32)
         swattention_qk = SWAttention_QK_RPB()

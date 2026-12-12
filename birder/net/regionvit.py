@@ -23,6 +23,7 @@ from torch import nn
 from torchvision.ops import MLP
 from torchvision.ops import StochasticDepth
 
+from birder.layers import NormBase
 from birder.model_registry import registry
 from birder.net.base import DetectorBackbone
 from birder.net.base import staged_stochastic_depth_rates
@@ -122,7 +123,7 @@ class SequentialWithTwo(nn.Sequential):
         return (cls_tokens, patch_tokens)
 
 
-class LayerNorm2d(nn.Module):
+class LayerNorm2d(NormBase):
     def __init__(self, channels: int, eps: float = 1e-5) -> None:
         super().__init__()
 

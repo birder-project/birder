@@ -81,16 +81,11 @@ class DINOHeadMRL(nn.Module):
             ]
         )
 
+        out_dims = _get_nesting_list(out_dim, len(self.nesting_list))
         self.last_layers = nn.ModuleList(
             [
-                nn.utils.parametrizations.weight_norm(
-                    nn.Linear(
-                        bottleneck_dim,
-                        int(out_dim * (dim / self.nesting_list[-1])),
-                        bias=False,
-                    )
-                )
-                for dim in self.nesting_list
+                nn.utils.parametrizations.weight_norm(nn.Linear(bottleneck_dim, level_out_dim, bias=False))
+                for level_out_dim in out_dims
             ]
         )
         for layer in self.last_layers:

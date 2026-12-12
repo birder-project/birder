@@ -584,7 +584,7 @@ class RT_DETRDecoder(nn.Module):
         output_memory = self.enc_output(memory)
         enc_outputs_class = self.enc_score_head(output_memory)
         if memory_padding_mask is not None:
-            enc_outputs_class = enc_outputs_class.masked_fill(memory_padding_mask[..., None], float("-inf"))
+            enc_outputs_class = enc_outputs_class.masked_fill(memory_padding_mask[..., None], -65504.0)
 
         # Select top-k queries based on classification confidence
         _, topk_ind = torch.topk(enc_outputs_class.amax(dim=-1), self.num_queries, dim=1)
@@ -952,7 +952,7 @@ class RT_DETR_v2(DetectionBaseNet):
     ) -> dict[str, torch.Tensor]:
         # Compute the average number of target boxes across all nodes
         num_boxes = sum(len(t["labels"]) for t in targets)
-        num_boxes = torch.as_tensor([num_boxes], dtype=torch.float, device=out_logits.device)
+        num_boxes = torch.as_tensor([num_boxes], dtype=torch.float32, device=out_logits.device)
         if training_utils.is_dist_available_and_initialized() is True:
             torch.distributed.all_reduce(num_boxes)
 
@@ -1046,6 +1046,11 @@ class RT_DETR_v2(DetectionBaseNet):
         losses: dict[str, torch.Tensor] = self._compute_loss_from_outputs(
             targets, out_bboxes, out_logits, enc_topk_bboxes, enc_topk_logits, dn_out_bboxes, dn_out_logits, dn_meta
         )
+
+        if dn_meta is None and self.num_denoising > 0:
+            # No denoising queries (no objects in this batch), keep the embedding in the graph so DDP
+            # (without find_unused_parameters) still receives its gradient on every rank
+            losses["labels"] = losses["labels"] + 0.0 * self.denoising_class_embed.weight.sum()
 
         return losses
 

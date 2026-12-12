@@ -328,6 +328,12 @@ def infer_dataloader(
             if targets[0] != settings.NO_LABEL:
                 targets = InferenceTransform.postprocess(targets, image_sizes, orig_sizes)
 
+                # Tensors from dataloader workers hold an open file each, copy to release them
+                targets = [
+                    {k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in target.items()}
+                    for target in targets
+                ]
+
             detections_list.extend(detections)
 
             # Set targets and sample list

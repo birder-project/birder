@@ -124,7 +124,9 @@ def add_lr_wd_args(
         group.add_argument("--backbone-lr", type=float, metavar="LR", help="backbone learning rate")
 
     group.add_argument(
-        "--lr-scale", type=int, help="reference batch size for LR scaling, if provided, LR will be scaled accordingly"
+        "--lr-scale",
+        type=int,
+        help="reference batch size for LR scaling, if provided, --lr, --bias-lr and --backbone-lr are scaled",
     )
     group.add_argument(
         "--lr-scale-type", type=str, choices=["linear", "sqrt"], default="linear", help="learning rate scaling type"
@@ -276,6 +278,12 @@ def add_ema_args(
         type=int,
         metavar="N",
         help="number of epochs/steps before EMA is applied (defaults to warmup epochs/steps, pass 0 to disable warmup)",
+    )
+    group.add_argument(
+        "--no-model-ema-stochastic-rounding",
+        default=False,
+        action="store_true",
+        help="disable stochastic rounding of bfloat16 EMA updates (updates below bfloat16 resolution are lost)",
     )
 
 
@@ -885,7 +893,12 @@ def add_training_data_args(
     if unsupervised is False:
         group.add_argument("--wds-class-file", type=str, metavar="FILE", help="class list file")
         group.add_argument("--wds-train-size", type=int, metavar="N", help="size of the wds training set")
-        group.add_argument("--wds-val-size", type=int, metavar="N", help="size of the wds validation set")
+        group.add_argument(
+            "--wds-val-size",
+            type=int,
+            metavar="N",
+            help="size of the wds validation set (must match the actual size, does not limit validation)",
+        )
         group.add_argument(
             "--wds-training-split", type=str, default="training", metavar="NAME", help="wds dataset train split"
         )
@@ -1061,6 +1074,8 @@ def common_args_validation(args: argparse.Namespace) -> None:
     if hasattr(args, "model_ema_steps") is True:
         if args.model_ema_steps < 1:
             raise ValidationError("--model-ema-steps must be >= 1")
+        if args.no_model_ema_stochastic_rounding is True and args.model_ema is False:
+            raise ValidationError("--no-model-ema-stochastic-rounding requires --model-ema")
 
     # Gradient checkpointing args
     if hasattr(args, "grad_checkpointing_segments") is True:

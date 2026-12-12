@@ -1,6 +1,7 @@
 import argparse
 import logging
 import re
+from collections.abc import Callable
 from collections.abc import Sequence
 from typing import Any
 from typing import Optional
@@ -211,12 +212,49 @@ def gather_full_optimizer_state_dict(
     return get_optimizer_state_dict(net, optimizer, options=options)  # type: ignore[no-any-return]
 
 
+def _canonical_fqn(name: str) -> str:
+    # Parameter names as the distributed checkpoint API reports them (without checkpoint and compile wrapper prefixes)
+    return name.replace("_checkpoint_wrapped_module.", "").replace("_orig_mod.", "")
+
+
 def load_full_optimizer_state_dict(
     net: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
     optimizer_state: dict[str, Any],
     broadcast_from_rank0: bool = False,
     strict: bool = True,
+    allow_missing_state: Optional[Callable[[str], bool]] = None,
 ) -> None:
+    """
+    Load a full (unsharded) optimizer state dict into a sharded optimizer
+
+    A strict load requires saved state for every trainable parameter. allow_missing_state is a predicate on
+    parameter FQNs whose state may be missing, e.g., parameters that were never updated before the checkpoint.
+    When all missing states match it the load is relaxed, any other missing state remains an error.
+    Allowed missing parameters start without optimizer state, as if they were never updated.
+    """
+
+    if broadcast_from_rank0 is True and allow_missing_state is not None:
+        raise ValueError(
+            "allow_missing_state requires the full optimizer state on every rank (broadcast_from_rank0=False)"
+        )
+
+    relaxed_params: list[torch.Tensor] = []
+    if strict is True and allow_missing_state is not None:
+        optimized = {id(p) for group in optimizer.param_groups for p in group["params"]}
+        params = {
+            _canonical_fqn(name): p for name, p in net.named_parameters() if p.requires_grad and id(p) in optimized
+        }
+        missing = [fqn for fqn in params if fqn not in optimizer_state["state"]]
+        if len(missing) > 0 and all(allow_missing_state(fqn) for fqn in missing):
+            logger.info(f"Loading optimizer state without state for {len(missing)} parameters: {', '.join(missing)}")
+            relaxed_params = [params[fqn] for fqn in missing]
+            strict = False
+
     options = StateDictOptions(full_state_dict=True, broadcast_from_rank0=broadcast_from_rank0, strict=strict)
     set_optimizer_state_dict(net, optimizer, optimizer_state, options=options)
+
+    # The loader initializes every state with a zero gradient step, drop it for the allowed missing parameters
+    # so they initialize on their first real update (e.g., AdamW bias correction starts at step 1)
+    for param in relaxed_params:
+        optimizer.state.pop(param, None)

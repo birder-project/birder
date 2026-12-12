@@ -394,10 +394,10 @@ class YOLO_v2(DetectionBaseNet):
             best_anchors = iou_with_anchors.argmax(dim=1)
 
             # Compute grid coordinates
-            grid_x = (box_centers[:, 0] / stride_w).clamp(0, W - 1)
-            grid_y = (box_centers[:, 1] / stride_h).clamp(0, H - 1)
-            gi = grid_x.long()
-            gj = grid_y.long()
+            grid_x = box_centers[:, 0] / stride_w
+            grid_y = box_centers[:, 1] / stride_h
+            gi = grid_x.long().clamp(0, W - 1)
+            gj = grid_y.long().clamp(0, H - 1)
 
             # Target offsets (relative to grid cell)
             tx = (grid_x - gi.float()).to(dtype)

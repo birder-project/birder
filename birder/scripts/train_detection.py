@@ -32,6 +32,7 @@ from birder.conf import settings
 from birder.data.collators.detection import BatchRandomResizeCollator
 from birder.data.collators.detection import DetectionCollator
 from birder.data.dataloader.webdataset import make_wds_loader
+from birder.data.datasets.coco import CocoInference
 from birder.data.datasets.coco import CocoMosaicTraining
 from birder.data.datasets.coco import CocoTraining
 from birder.data.datasets.coco import build_label_mapping_indices
@@ -59,6 +60,7 @@ class VirtualEpochMosaicSampler(torch.utils.data.Sampler[tuple[int, bool]]):
     This is intended for virtual-epoch training with a long-lived DataLoader iterator.
     Calling set_epoch() updates the mosaic probability for subsequently generated samples,
     but with num_workers > 0 already-prefetched batches may still reflect the previous epoch.
+    The epoch does not affect the wrapped sampler, whose stream position is set by set_start_sample().
     """
 
     def __init__(
@@ -82,8 +84,9 @@ class VirtualEpochMosaicSampler(torch.utils.data.Sampler[tuple[int, bool]]):
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = epoch
-        if hasattr(self.sampler, "set_epoch") is True:
-            self.sampler.set_epoch(epoch)
+
+    def set_start_sample(self, start_sample: int) -> None:
+        self.sampler.set_start_sample(start_sample)
 
 
 def _rebind_forward_functions(model: torch.nn.Module) -> None:
@@ -257,6 +260,7 @@ def train(args: argparse.Namespace) -> None:
                 shuffle=True,
                 transform=transforms,
                 label_remap=label_remap,
+                drop_crowds=True,
                 cache_dir=args.wds_cache_dir,
             )
         validation_dataset = make_wds_detection_dataset(
@@ -264,6 +268,8 @@ def train(args: argparse.Namespace) -> None:
             dataset_size=val_size,
             shuffle=False,
             transform=InferenceTransform(args.size, rgb_stats, transform_dynamic_size, validation_max_size),
+            samples_names=True,
+            return_orig_sizes=True,
             label_remap=label_remap,
             cache_dir=args.wds_cache_dir,
         )
@@ -322,7 +328,7 @@ def train(args: argparse.Namespace) -> None:
                 args.data_path, args.coco_json_path, transforms=transforms, normalize_empty_targets=True
             )
 
-        validation_dataset = CocoTraining(
+        validation_dataset = CocoInference(
             args.val_path,
             args.coco_val_json_path,
             transforms=InferenceTransform(args.size, rgb_stats, transform_dynamic_size, validation_max_size),
@@ -404,7 +410,7 @@ def train(args: argparse.Namespace) -> None:
     else:
         train_collate_fn = DetectionCollator(0, size_divisible=args.multiscale_step)
 
-    validation_collate_fn = DetectionCollator(0, size_divisible=args.multiscale_step)
+    validation_collate_fn = DetectionCollator(1, size_divisible=args.multiscale_step)
 
     if args.wds is True:
         training_loader = make_wds_loader(
@@ -430,6 +436,7 @@ def train(args: argparse.Namespace) -> None:
             pin_memory=args.pin_memory,
             drop_last=False,
             persistent_workers=args.persistent_workers,
+            exact=args.val_subset_size is None,  # The WDS subset is sliced per worker, so it cannot be exact
         )
     else:
         if virtual_epoch_mode is True and mosaic_dataset is not None:
@@ -557,6 +564,7 @@ def train(args: argparse.Namespace) -> None:
                 epoch=args.backbone_epoch,
                 new_size=args.size,
                 strict=not args.non_strict_weights,
+                load_states=False,
             )
             if checkpoint_rgb_stats != rgb_stats:
                 logger.warning(
@@ -577,6 +585,7 @@ def train(args: argparse.Namespace) -> None:
                 epoch=None,
                 new_size=args.size,
                 strict=not args.non_strict_weights,
+                load_states=False,
             )
             if checkpoint_rgb_stats != rgb_stats:
                 logger.warning(
@@ -659,8 +668,8 @@ def train(args: argparse.Namespace) -> None:
         backbone_layer_decay=args.backbone_layer_decay,
         layer_decay_min_scale=args.layer_decay_min_scale,
         layer_decay_no_opt_scale=args.layer_decay_no_opt_scale,
-        bias_lr=args.bias_lr,
-        backbone_lr=args.backbone_lr,
+        bias_lr=training_utils.scale_optional_lr(args, args.bias_lr),
+        backbone_lr=training_utils.scale_optional_lr(args, args.backbone_lr),
         custom_layer_lr_scale=args.custom_layer_lr_scale,
     )
 
@@ -685,6 +694,7 @@ def train(args: argparse.Namespace) -> None:
     # Load states
     if args.load_states is True:
         optimizer.load_state_dict(training_states.optimizer_state)
+        training_utils.reset_optimizer_states(optimizer, net, training_states.resized_param_names)
         scheduler.load_state_dict(training_states.scheduler_state)
         if scaler is not None:
             scaler.load_state_dict(training_states.scaler_state)
@@ -758,6 +768,14 @@ def train(args: argparse.Namespace) -> None:
         else:
             _rebind_forward_functions(model_ema.module)
 
+        if args.compile_backbone is True:
+            # The deep copy shares the live backbone's compiled detection_features, compile the EMA backbone separately
+            ema_backbone = model_ema.module.backbone
+            del ema_backbone.detection_features  # Back to the class method, bound to the EMA backbone
+            ema_backbone.detection_features = torch.compile(
+                ema_backbone.detection_features, fullgraph=args.compile_fullgraph, mode=args.compile_mode
+            )
+
         model_to_save = model_ema.module  # Save EMA model weights as default weights
         eval_model = model_ema  # Use EMA for evaluation
 
@@ -783,7 +801,8 @@ def train(args: argparse.Namespace) -> None:
         max_detection_thresholds=max_detection_thresholds,
         average="macro",
         backend="faster_coco_eval",
-    ).to(device)
+        sync_on_compute=False,  # Ranks are gathered manually, see the validation loop
+    )
     metric_list = [
         "map",
         "map_small",
@@ -841,6 +860,12 @@ def train(args: argparse.Namespace) -> None:
     #
     optimizer_step = (begin_epoch - 1) * optimizer_steps_per_epoch
     if virtual_epoch_mode is True:
+        # Continue the sampler stream from where the previous run stopped (per rank)
+        train_sampler.set_start_sample((begin_epoch - 1) * epoch_num_batches * batch_size)
+        if isinstance(train_sampler, VirtualEpochMosaicSampler):
+            # Set the mosaic epoch before the iterator prefetches its first batches
+            train_sampler.set_epoch(begin_epoch)
+
         train_iter = iter(training_loader)
 
     running_loss = training_utils.SmoothedValue()
@@ -858,9 +883,11 @@ def train(args: argparse.Namespace) -> None:
 
         validation_metrics.reset()
 
-        if args.distributed is True or virtual_epoch_mode is True:
+        if virtual_epoch_mode is False:
             train_sampler.set_epoch(epoch)
-        if mosaic_dataset is not None and not isinstance(train_sampler, VirtualEpochMosaicSampler):
+        if isinstance(train_sampler, VirtualEpochMosaicSampler):
+            train_sampler.set_epoch(epoch)
+        elif mosaic_dataset is not None:
             mosaic_dataset.update_mosaic_prob(epoch)
 
         progress = tqdm(
@@ -934,7 +961,6 @@ def train(args: argparse.Namespace) -> None:
                 if step_update is True:
                     scheduler.step()
 
-            if optimizer_update is True:
                 optimizer_step += 1
 
             # Exponential moving average
@@ -945,7 +971,7 @@ def train(args: argparse.Namespace) -> None:
                     model_ema.n_averaged.fill_(0)
 
             # Statistics
-            running_loss.update(raw_loss.detach())
+            running_loss.update(raw_loss.detach(), n=inputs.size(0))
 
             # Dynamically create trackers on first batch
             if len(loss_trackers) == 0:
@@ -954,7 +980,7 @@ def train(args: argparse.Namespace) -> None:
 
             # Update individual loss trackers
             for key, value in losses.items():
-                loss_trackers[key].update(value.detach())
+                loss_trackers[key].update(value.detach(), n=inputs.size(0))
 
             # Write statistics
             if (i + 1) % args.log_interval == 0 or i == last_batch_idx:
@@ -996,7 +1022,7 @@ def train(args: argparse.Namespace) -> None:
                     )
 
             # Update progress bar
-            progress.update(n=batch_size * args.world_size)
+            progress.update(n=inputs.size(0) * args.world_size)
 
         progress.close()
 
@@ -1019,8 +1045,10 @@ def train(args: argparse.Namespace) -> None:
             log.info(f"[Val] Starting validation for epoch {epoch}/{epochs-1}...")
 
         epoch_start = time.time()
+        val_detections: list[dict[str, torch.Tensor]] = []
+        val_targets: list[dict[str, Any]] = []
         with torch.inference_mode():
-            for inputs, targets, masks, image_sizes in validation_loader:
+            for _, inputs, targets, orig_sizes, masks, image_sizes in validation_loader:
                 if args.channels_last is True:
                     inputs = inputs.to(device, dtype=model_dtype, non_blocking=True, memory_format=torch.channels_last)
                 else:
@@ -1036,17 +1064,25 @@ def train(args: argparse.Namespace) -> None:
                 with torch.amp.autocast(device.type, enabled=args.amp, dtype=amp_dtype):
                     detections, losses = eval_model(inputs, masks=masks, image_sizes=image_sizes)
 
+                # Evaluate in original image coordinates, as the COCO object size ranges assume
+                detections = InferenceTransform.postprocess(detections, image_sizes, orig_sizes)
+                targets = InferenceTransform.postprocess(targets, image_sizes, orig_sizes)
+
                 for target in targets:
                     # TorchMetrics requires correctly shaped tensors for empty targets
                     if "boxes" not in target:
-                        target["boxes"] = torch.empty((0, 4), dtype=torch.float, device=device)
+                        target["boxes"] = torch.empty((0, 4), dtype=torch.float32, device=device)
                         target["labels"] = torch.empty((0,), dtype=torch.int64, device=device)
 
                 # Statistics
-                validation_metrics(detections, targets)
+                val_detections.extend([{k: v.cpu() for k, v in d.items()} for d in detections])
+                val_targets.extend(
+                    {k: v.to("cpu", copy=True) if isinstance(v, torch.Tensor) else v for k, v in t.items()}
+                    for t in targets
+                )
 
                 # Update progress bar
-                progress.update(n=batch_size * args.world_size)
+                progress.update(n=len(targets) * args.world_size)
 
         time_now = time.time()
         rate = len(validation_dataset) / (time_now - epoch_start)
@@ -1059,6 +1095,15 @@ def train(args: argparse.Namespace) -> None:
 
         progress.close()
 
+        # Exact WebDataset loading can give ranks different numbers of images, but the TorchMetrics sync
+        # gathers one image at a time and requires equal counts. Gather all images to every rank instead.
+        if args.distributed is True:
+            gathered: list[Any] = [None] * args.world_size
+            torch.distributed.all_gather_object(gathered, (val_detections, val_targets))
+            val_detections = [d for rank_detections, _ in gathered for d in rank_detections]
+            val_targets = [t for _, rank_targets in gathered for t in rank_targets]
+
+        validation_metrics.update(val_detections, val_targets)
         validation_metrics_dict = validation_metrics.compute()
 
         # Write statistics
@@ -1290,6 +1335,8 @@ def validate_args(args: argparse.Namespace) -> None:
         raise cli.ValidationError("--backbone is required")
     if registry.exists(args.network, task=Task.OBJECT_DETECTION) is False:
         raise cli.ValidationError(f"--network {args.network} not supported, see list-models tool for available options")
+    if args.reset_head is True and (args.load_states is True or args.load_ema is True):
+        raise cli.ValidationError("--reset-head cannot be used with --load-states or --load-ema")
     if registry.exists(args.backbone, net_type=DetectorBackbone) is False:
         raise cli.ValidationError(
             f"--backbone {args.backbone} not supported, see list-models tool for available options"
@@ -1310,8 +1357,12 @@ def validate_args(args: argparse.Namespace) -> None:
     if active_model_freeze is not None and active_backbone_freeze is not None:
         raise cli.ValidationError(f"{active_model_freeze} cannot be used with {active_backbone_freeze}")
 
+    if args.channels != 3:
+        raise cli.ValidationError("--channels must be 3, detection images are always decoded as RGB")
     if args.multiscale is True and args.aug_type != "birder":
         raise cli.ValidationError(f"--multiscale only supported with --aug-type birder, got {args.aug_type}")
+    if args.aug_type in {"lsj", "fixed_detr"} and (args.dynamic_size is True or args.max_size is not None):
+        raise cli.ValidationError(f"--dynamic-size and --max-size are not supported with --aug-type {args.aug_type}")
     if args.batch_multiscale is True:
         if args.dynamic_size is True or args.multiscale is True or args.max_size is not None:
             raise cli.ValidationError(

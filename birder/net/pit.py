@@ -16,11 +16,11 @@ from typing import Any
 from typing import Optional
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from birder.model_registry import registry
 from birder.net.base import DetectorBackbone
+from birder.net.base import interpolate_polyphase
 from birder.net.base import staged_stochastic_depth_rates
 from birder.net.vit import Encoder
 
@@ -286,12 +286,7 @@ class PiT(DetectorBackbone):
         width = (new_size[1] - self.patch_size[1]) // self.patch_stride[1] + 1
 
         with torch.no_grad():
-            pos_embed = self.pos_embed
-            if pos_embed.dtype in (torch.float16, torch.bfloat16):
-                pos_embed = pos_embed.float()
-
-            pos_embed = F.interpolate(pos_embed, (height, width), mode="bicubic", antialias=True)
-            pos_embed = pos_embed.to(self.pos_embed.dtype)
+            pos_embed = interpolate_polyphase(self.pos_embed, (height, width), stride=(2, 2))
 
         self.pos_embed = nn.Parameter(pos_embed, requires_grad=self.pos_embed.requires_grad)
 

@@ -51,6 +51,7 @@ from birder.net.base import MaskedTokenRetentionMixin
 from birder.net.base import PreTrainEncoder
 from birder.net.base import TokenOmissionResultType
 from birder.net.base import TokenRetentionResultType
+from birder.net.base import interpolate_polyphase
 from birder.net.base import normalize_out_indices
 from birder.net.base import stochastic_depth_rates
 
@@ -64,10 +65,13 @@ def adjust_position_embedding(
     num_prefix_tokens: int,
     interpolation_mode: str = "bicubic",
     antialias: bool = True,
+    polyphase_stride: Optional[tuple[int, int]] = None,
 ) -> torch.Tensor:
     """
     Adapted from
     https://github.com/huggingface/pytorch-image-models/blob/main/timm/layers/pos_embed.py
+
+    When polyphase_stride is set, each phase sub-grid is interpolated independently (see interpolate_polyphase).
     """
 
     pos_embedding_prefix = pos_embedding[:, :num_prefix_tokens]
@@ -78,7 +82,13 @@ def adjust_position_embedding(
     orig_dtype = pos_embedding.dtype
     pos_embedding = pos_embedding.float()  # Interpolate needs float32
     pos_embedding = pos_embedding.reshape(1, old_base_size[0], old_base_size[1], -1).permute(0, 3, 1, 2)
-    pos_embedding = F.interpolate(pos_embedding, size=new_base_size, mode=interpolation_mode, antialias=antialias)
+    if polyphase_stride is None:
+        pos_embedding = F.interpolate(pos_embedding, size=new_base_size, mode=interpolation_mode, antialias=antialias)
+    else:
+        pos_embedding = interpolate_polyphase(
+            pos_embedding, new_base_size, polyphase_stride, mode=interpolation_mode, antialias=antialias
+        )
+
     pos_embedding = pos_embedding.permute(0, 2, 3, 1).reshape(1, -1, embed_dim)
     pos_embedding = pos_embedding.to(orig_dtype)
 

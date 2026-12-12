@@ -589,6 +589,16 @@ registry.register_model_config(
         "drop_path_rate": 0.2,
     },
 )
+registry.register_model_config(  # For HTS-AT - https://arxiv.org/abs/2202.00874
+    "swin_transformer_v1_t_c1",
+    Swin_Transformer_v1,
+    config={
+        "embed_dim": 96,
+        "depths": [2, 2, 6, 2],
+        "num_heads": [4, 8, 16, 32],
+        "drop_path_rate": 0.1,
+    },
+)
 registry.register_model_config(
     "swin_transformer_v1_s",
     Swin_Transformer_v1,
@@ -607,6 +617,16 @@ registry.register_model_config(
         "depths": [2, 2, 18, 2],
         "num_heads": [4, 8, 16, 32],
         "drop_path_rate": 0.5,
+    },
+)
+registry.register_model_config(  # For HTS-AT (LAION-CLAP) - https://arxiv.org/abs/2202.00874
+    "swin_transformer_v1_b_c1",
+    Swin_Transformer_v1,
+    config={
+        "embed_dim": 128,
+        "depths": [2, 2, 12, 2],
+        "num_heads": [4, 8, 16, 32],
+        "drop_path_rate": 0.1,
     },
 )
 registry.register_model_config(

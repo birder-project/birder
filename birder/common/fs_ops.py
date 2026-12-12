@@ -372,10 +372,24 @@ class TrainingStates(NamedTuple):
     model_base_state: Optional[dict[str, Any]]
     ema_model_state: Optional[dict[str, Any]] = None
     extra_states: Optional[dict[str, Any]] = None
+    resized_param_names: tuple[str, ...] = ()  # Replaced by a resize after loading, their optimizer states are stale
 
     @classmethod
     def empty(cls) -> "TrainingStates":
         return cls(None, None, None, None, None)
+
+
+def adjust_size_and_get_replaced(net: BaseNet | DetectionBaseNet, new_size: tuple[int, int]) -> list[str]:
+    """
+    Adjust the model input size and return the names of the parameters replaced by the resize
+
+    Optimizer states saved for these parameters (e.g., moments of resized position embeddings) no longer match them.
+    """
+
+    params_before = dict(net.named_parameters())
+    net.adjust_size(new_size)
+
+    return [name for name, param in net.named_parameters() if params_before.get(name) is not param]
 
 
 def _load_states(states_path: Path, device: torch.device) -> TrainingStates:
@@ -408,7 +422,13 @@ class SimpleCheckpointStates(NamedTuple):
 
 
 def load_simple_checkpoint(
-    device: torch.device, net: torch.nn.Module, network_name: str, *, epoch: Optional[int] = None, strict: bool = True
+    device: torch.device,
+    net: torch.nn.Module,
+    network_name: str,
+    *,
+    epoch: Optional[int] = None,
+    strict: bool = True,
+    load_states: bool = True,
 ) -> SimpleCheckpointStates:
     path = model_path(network_name, epoch=epoch)
     states_path = model_path(network_name, epoch=epoch, states=True)
@@ -416,7 +436,10 @@ def load_simple_checkpoint(
     # Load model and training states
     logger.info(f"Loading model from {path} on device {device}...")
     model_dict: dict[str, Any] = torch.load(path, map_location=device, weights_only=True)
-    training_states = _load_states(states_path, device)
+    if load_states is True:
+        training_states = _load_states(states_path, device)
+    else:
+        training_states = TrainingStates.empty()
 
     # When a checkpoint was trained with EMA:
     #   The primary weights in the checkpoint file are the EMA weights
@@ -448,6 +471,7 @@ def load_checkpoint(
     epoch: Optional[int] = None,
     new_size: Optional[tuple[int, int]] = None,
     strict: bool = True,
+    load_states: bool = True,
 ) -> CheckpointStates:
     network_name = get_network_name(network, tag)
     path = model_path(network_name, epoch=epoch)
@@ -456,7 +480,10 @@ def load_checkpoint(
     # Load model and training states
     logger.info(f"Loading model from {path} on device {device}...")
     model_dict: dict[str, Any] = torch.load(path, map_location=device, weights_only=True)
-    training_states = _load_states(states_path, device)
+    if load_states is True:
+        training_states = _load_states(states_path, device)
+    else:
+        training_states = TrainingStates.empty()
 
     # Extract auxiliary data
     class_to_idx: dict[str, int] = model_dict["class_to_idx"]
@@ -491,8 +518,9 @@ def load_checkpoint(
     else:
         net.load_state_dict(model_dict["state"], strict=strict)
 
-    if new_size is not None:
-        net.adjust_size(new_size)
+    if new_size is not None and new_size != size:
+        resized_param_names = adjust_size_and_get_replaced(net, new_size)
+        training_states = training_states._replace(resized_param_names=tuple(resized_param_names))
 
     net.to(device)
 
@@ -601,12 +629,20 @@ def load_detection_checkpoint(
     #   The base_state contain the non-EMA weights
     if training_states.model_base_state is not None:
         net.load_state_dict(training_states.model_base_state, strict=strict)
-        training_states = training_states._replace(ema_model_state=model_dict["state"])
+        ema_model_state = model_dict["state"]
+        if new_size is not None and new_size != size:
+            ema_net = copy.deepcopy(net)
+            ema_net.load_state_dict(ema_model_state, strict=strict)
+            ema_net.adjust_size(new_size)
+            ema_model_state = ema_net.state_dict()
+
+        training_states = training_states._replace(ema_model_state=ema_model_state)
     else:
         net.load_state_dict(model_dict["state"], strict=strict)
 
-    if new_size is not None:
-        net.adjust_size(new_size)
+    if new_size is not None and new_size != size:
+        resized_param_names = adjust_size_and_get_replaced(net, new_size)
+        training_states = training_states._replace(resized_param_names=tuple(resized_param_names))
 
     net.to(device)
 
@@ -1386,19 +1422,27 @@ def collect_samples_from_paths(
 
 
 def wds_braces_from_path(wds_directory: Path, prefix: str = "") -> tuple[str, int]:
-    shard_names = sorted([f.stem for f in wds_directory.glob(f"{prefix}*.tar")])
-    shard_name = shard_names[0]
-    idx = len(shard_name)
-    for c in shard_name[::-1]:
-        if c != "0":
-            break
+    shard_pattern = re.compile(r"^(.*?)(\d+)$")
+    shards = []
+    for f in wds_directory.glob(f"{prefix}*.tar"):
+        match = shard_pattern.match(f.stem)
+        if match is None:
+            raise ValueError(f"Shard name '{f.stem}' does not end with a shard number")
 
-        idx -= 1
+        shards.append((match.group(1), match.group(2)))
 
-    shard_prefix = shard_name[:idx]
-    shard_num_start = shard_names[0][idx:]
-    shard_num_end = shard_names[-1][idx:]
+    shard_prefixes = {shard_prefix for shard_prefix, _ in shards}
+    if len(shard_prefixes) != 1:
+        raise ValueError(f"Expected a single shard prefix, got {sorted(shard_prefixes)}")
+
+    shards.sort(key=lambda item: int(item[1]))
+    shard_prefix = shards[0][0]
+    shard_num_start = shards[0][1]
+    shard_num_end = shards[-1][1]
+    num_shards = len(shards)
+    if int(shard_num_end) - int(shard_num_start) + 1 != num_shards:
+        raise ValueError(f"Shard numbers in {wds_directory} are not contiguous")
+
     wds_path = f"{wds_directory}/{shard_prefix}{{{shard_num_start}..{shard_num_end}}}.tar"
-    num_shards = len(shard_names)
 
     return (wds_path, num_shards)

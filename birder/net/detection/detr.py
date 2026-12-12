@@ -366,7 +366,7 @@ class DETR(DetectionBaseNet):
     ) -> dict[str, torch.Tensor]:
         # Compute the average number of target boxes across all nodes, for normalization purposes
         num_boxes = sum(len(t["labels"]) for t in targets)
-        num_boxes = torch.as_tensor([num_boxes], dtype=torch.float, device=cls_logits.device)
+        num_boxes = torch.as_tensor([num_boxes], dtype=torch.float32, device=cls_logits.device)
         if training_utils.is_dist_available_and_initialized() is True:
             torch.distributed.all_reduce(num_boxes)
 

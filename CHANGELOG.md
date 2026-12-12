@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.9.0 - 2026-12-12
+
+### Added
+
+- **Mobile iFormer**: Added [Mobile iFormer](https://arxiv.org/abs/2501.15369) image classification model.
+- **Model EMA Stochastic Rounding**: bfloat16 EMA updates now use stochastic rounding by default, so updates below bfloat16 resolution are no longer lost (disable with `--no-model-ema-stochastic-rounding`).
+- **Teacher EMA Stochastic Rounding**: bfloat16 teacher EMA updates in BYOL, CAPI, CAPI-DINO, data2vec, data2vec2, DINO v1, DINOv2, Franca, iBOT, I-JEPA, MMCR and SimDINOv2 now use stochastic rounding by default, including FSDP sharded teachers (disable with `--no-teacher-stochastic-rounding`).
+- **Backbone EMA Stochastic Rounding**: bfloat16 backbone EMA updates in NEPA and DINOv2 distillation now use stochastic rounding by default (disable with `--no-ema-stochastic-rounding`).
+- **DINOv2 and SimDINOv2 Image Embedding Normalization**: Added opt-in `--image-embedding-norm` to apply LayerNorm to student and teacher image embeddings before the DINO head (and the KoLeo loss in DINOv2). DINOv2 distillation sets it separately for the student (`--image-embedding-norm`) and the teacher (`--teacher-image-embedding-norm`).
+- **LabelMe and VOC Conversion**: `labelme-to-coco` and `voc-to-coco` now write the `area` field, and `labelme-to-coco` converts the per-box `crowd` flag to `iscrowd`.
+
+### Changed
+
+- **Backbone EMA**: MoE expert biases in the NEPA and DINOv2 distillation backbone EMA are now averaged with the other buffers instead of copied from the model.
+- **Teacher EMA**: MoE expert biases in the CAPI, CAPI-DINO, data2vec, data2vec2, DINOv2, Franca and SimDINOv2 teachers are now averaged with the other backbone buffers instead of copied from the student.
+- **PiT and Hiera Resolution Change**: Position embeddings are now resized per polyphase sub-grid, preserving the periodic phase pattern that plain bicubic interpolation blurred.
+- **Learning Rate Scaling**: `--lr-scale` now also scales `--bias-lr` and `--backbone-lr`, instead of only `--lr`, keeping their ratio to the base learning rate at any batch size.
+
+### Fixed
+
+- **WebDataset Training Order**: Shard order now changes every epoch instead of repeating the same order, which made fixed-length epochs skip the same shard tails every epoch.
+- **Virtual Epoch Sampling**: With `--steps-per-epoch` on map-style datasets, every pass over the data now uses a new shuffle, instead of virtual epochs longer than a pass repeating shuffles. Resumed runs now continue the sample stream where the previous run stopped, instead of restarting from the first shuffle (when using data loader workers) and skipping the rest of the interrupted pass.
+- **Distributed Samplers**: Fixed a crash with very small datasets on many ranks.
+- **Distributed Seed**: `--seed` is now offset by the rank, so ranks no longer draw the same augmentations, masks and stochastic depth. With `--ra-sampler`, this made repeated augmentations of an image identical across GPUs.
+- **Repeated Augmentation**: `--ra-sampler` now raises an error in single-process training instead of being silently ignored.
+- **WebDataset Validation**: `train`, `train_kd` and `train_detection` validation now sees every sample exactly once, instead of skipping some samples and repeating others.
+- **Detection Prediction**: `predict_detection` on COCO JSON and WebDataset datasets now uses the `iscrowd` and `area` annotation fields, matching the official COCO evaluation. Crowd boxes were scored as regular objects and object sizes were based on the box area.
+- **Detection Training**: `train_detection` no longer trains on crowd annotations (`iscrowd`).
+- **Detection Reports**: The detection confusion matrix and object counts no longer treat crowd annotations as regular objects. Correct detections inside a crowd were counted as false detections.
+- **Epoch Metrics**: Epoch loss and accuracy in `train`, `train_kd` and `train_detection` now weight each batch by its size.
+- **Training Metrics**: Epoch metrics are now accumulated in float32, low precision losses (e.g. `--model-dtype bfloat16`) were reported with the wrong value.
+- **Model EMA**: The EMA copy of BatchNorm `num_batches_tracked` now follows the model instead of keeping its initial value.
+- **DINO v1**: Fixed bfloat16 forward failing when accumulating crop embeddings.
+- **Backbone EMA**: The NEPA and DINOv2 distillation backbone EMA now also averages buffers (e.g. BatchNorm running statistics) instead of keeping their initial values.
+- **Teacher EMA**: The CAPI, CAPI-DINO, data2vec, data2vec2, DINOv2, Franca and SimDINOv2 teachers now also average backbone buffers, so teachers with BatchNorm backbones no longer run on their initial running statistics.
+- **CAPI and CAPI-DINO**: `--freeze-bn` and `--sync-bn` are now applied instead of being silently ignored.
+- **MIM Training**: `train_mim` now applies `--freeze-bn` and `--sync-bn` instead of silently ignoring them.
+- **DINOv2 Distillation**: Fixed `--freeze-bn` failing on the first student backbone EMA update with BatchNorm backbones.
+- **SSL Teachers and EMA Backbones**: DINO v1, iBOT, I-JEPA, DINOv2, Franca, SimDINOv2, NEPA and DINOv2 distillation now start every DDP rank from the same teacher or EMA backbone when trained without `--seed`.
+- **Scheduled Weight Decay**: In DINO v1, DINOv2, DINOv2 distillation, iBOT, I-JEPA, SimDINOv2 and Franca, `--wd-end` now schedules only the base weight decay, instead of overriding custom values (`--norm-wd`, `--bias-weight-decay`, `--transformer-embedding-decay` and `--custom-layer-wd`).
+- **Resolution Changes on Resume**: Resuming with `--load-states` at a new input size now resets the optimizer state of resized parameters (e.g., ViT position embeddings).
+- **YOLO Targets**: YOLO v2, v3, v4 and v4 Tiny no longer shift the box center targets of objects in the last grid row and column to the cell's edge.
+- **YOLO Loss**: YOLO v3, v4 and v4 Tiny no longer lose the box-size weighting of the regression loss under FP16 AMP.
+- **RTMDet**: Prior and box coordinates now follow the backbone's strides, instead of assuming a stride-32 backbone.
+- **RT-DETR and D-FINE**: Small images padded in a mixed-size batch no longer produce a NaN encoder classification loss (or, in D-FINE, a zeroed classification loss for the batch).
+- **RT-DETR and D-FINE Denoising**: Distributed training with denoising no longer hangs or fails when a process's batch has no objects.
+- **Single-Process Resume**: Resuming a single-process run with `--seed` now continues with the epoch's own sample order, instead of replaying the order from the first epoch.
+- **MoE Load Balancing**: Expert-bias updates are now computed in float32.
+- **WebDataset Size Detection**: Self-supervised training scripts now count image files when sizing local WebDataset shards, instead of `cls` files, which gave a size of zero for unlabeled shards.
+- **FSDP Resume**: DINOv2, Franca and CAPI-DINO can now resume with `--load-states` from a checkpoint saved during the last-layer freeze.
+- **WebDataset Shuffling**: Sample-level shuffling is now seeded, so with `--seed` WebDataset runs reproduce the same sample order and batches.
+
 ## 0.8.4 - 2026-10-24
 
 ### Added

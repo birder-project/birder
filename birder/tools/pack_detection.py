@@ -190,7 +190,8 @@ def _load_coco_targets(
             iscrowd.append(annotation.get("iscrowd", 0))
             annotation_ids.append(annotation["id"])
 
-        if drop_empty is True and len(boxes) == 0:
+        # Crowd annotations are not trained on, so crowd-only images count as empty
+        if drop_empty is True and all(crowd == 1 for crowd in iscrowd):
             continue
 
         samples.append(
@@ -585,7 +586,7 @@ def set_parser(subparsers: Any) -> None:
         description="pack a COCO detection dataset into webdataset",
         epilog=(
             "Usage examples:\n"
-            "python -m birder.tools pack-detection -j 4 --drop-empty --size 1024 --split validation "
+            "python -m birder.tools pack-detection -j 4 --size 1024 --split validation "
             "--class-file public_datasets_metadata/coco-classes.txt --data-path ~/Datasets/cocodataset/val2017 "
             "--coco-json-path ~/Datasets/cocodataset/annotations/instances_val2017.json\n"
             "python -m birder.tools pack-detection -j 4 --shuffle --max-size 80 "
@@ -622,7 +623,12 @@ def set_parser(subparsers: Any) -> None:
         help="performs calculation on multiple cores, set -1 to run on all cores",
     )
     subparser.add_argument("--shuffle", default=False, action="store_true", help="shuffle the dataset during packing")
-    subparser.add_argument("--drop-empty", default=False, action="store_true", help="skip images without annotations")
+    subparser.add_argument(
+        "--drop-empty",
+        default=False,
+        action="store_true",
+        help="skip images without annotations or with crowd annotations only",
+    )
     subparser.add_argument("--ignore-file", type=str, help="ignore list file, list of image file names to skip")
     subparser.add_argument("--size", type=int, help="resize image short dimension to size if bigger")
     subparser.add_argument("--format", type=str, choices=["webp", "png", "jpeg"], default="webp", help="file format")

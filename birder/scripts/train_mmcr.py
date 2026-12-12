@@ -29,6 +29,7 @@ import torch.amp
 import torchinfo
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
+from torchvision.datasets.folder import IMG_EXTENSIONS
 from tqdm import tqdm
 
 from birder.common import cli
@@ -159,6 +160,14 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     for p in net.momentum_encoder.parameters():
         p.requires_grad_(False)
 
+    # Same seed on all ranks keeps the teacher replicas identical (on identical device types),
+    # the resume epoch offset gives each resumed session a fresh rounding stream
+    teacher_stochastic_rounding = args.no_teacher_stochastic_rounding is False
+    teacher_ema_generator: Optional[torch.Generator] = None
+    if teacher_stochastic_rounding is True:
+        teacher_seed = (args.seed or 0) + (args.resume_epoch or 0)
+        teacher_ema_generator = torch.Generator(device=device).manual_seed(teacher_seed)
+
     if args.grad_checkpointing is True:
         net.backbone.set_grad_checkpointing(
             segments=args.grad_checkpointing_segments,
@@ -230,7 +239,9 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             if args.wds_size is not None:
                 dataset_size = args.wds_size
         else:
-            wds_path, dataset_size = prepare_wds_args(args.data_path[0], args.wds_size, device)
+            wds_path, dataset_size = prepare_wds_args(
+                args.data_path[0], args.wds_size, device, select_suffix=IMG_EXTENSIONS
+            )
 
         training_dataset = make_wds_dataset(
             wds_path,
@@ -357,7 +368,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         layer_decay=args.layer_decay,
         layer_decay_min_scale=args.layer_decay_min_scale,
         layer_decay_no_opt_scale=args.layer_decay_no_opt_scale,
-        bias_lr=args.bias_lr,
+        bias_lr=training_utils.scale_optional_lr(args, args.bias_lr),
         custom_layer_lr_scale=args.custom_layer_lr_scale,
     )
 
@@ -493,6 +504,8 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         if naflex_batch_processor is not None:
             naflex_batch_processor.set_epoch(begin_epoch)
 
+        # Continue the sampler stream from where the previous run stopped (per rank)
+        train_sampler.set_start_sample((begin_epoch - 1) * epoch_num_batches * batch_size)
         train_iter = iter(training_loader)
 
     running_loss = training_utils.SmoothedValue()
@@ -513,7 +526,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         if running_moe_aux_loss is not None:
             running_moe_aux_loss.clear()
 
-        if args.distributed is True or virtual_epoch_mode is True:
+        if virtual_epoch_mode is False:
             train_sampler.set_epoch(epoch)
 
         progress = tqdm(
@@ -609,15 +622,14 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
                 if step_update is True:
                     scheduler.step()
 
-            if optimizer_update is True:
                 # EMA update for the teacher
-                with torch.no_grad():
-                    m = args.momentum_tau
-                    torch._foreach_lerp_(
-                        list(net_without_ddp.momentum_encoder.parameters()),
-                        list(net_without_ddp.encoder.parameters()),
-                        weight=1 - m,
-                    )
+                training_utils.ema_update_(
+                    list(net_without_ddp.momentum_encoder.parameters()),
+                    list(net_without_ddp.encoder.parameters()),
+                    args.momentum_tau,
+                    stochastic_rounding=teacher_stochastic_rounding,
+                    generator=teacher_ema_generator,
+                )
 
             # Statistics
             running_loss.update(mmcr_training_loss.detach())
@@ -805,6 +817,12 @@ def get_args_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lambda-coeff", type=float, default=0.0, help="weight of local nuc")
     parser.add_argument("--n-aug", type=int, default=2, help="number of views")
     parser.add_argument("--momentum-tau", type=float, default=0.99, help="base EMA parameter for momentum update")
+    parser.add_argument(
+        "--no-teacher-stochastic-rounding",
+        default=False,
+        action="store_true",
+        help="disable stochastic rounding of bfloat16 teacher EMA updates (updates below bfloat16 resolution are lost)",
+    )
     parser.add_argument(
         "--moe-training",
         default=False,

@@ -68,6 +68,16 @@ def sinkhorn_knopp_(M: torch.Tensor, temp: float, n_iterations: int, eps: float 
 
 
 class SinkhornQueue(nn.Module):
+    """
+    Per-process queue of past teacher outputs for the Sinkhorn-Knopp normalization
+
+    The queue is stored in module buffers. In distributed training with buffer broadcasting
+    (DDP broadcast_buffers or the FSDP per-step buffer broadcast), rank 0's queue overwrites
+    the queues of the other ranks at every broadcast. The global normalization then repeats
+    rank 0's history once per rank, and the whole queue is transferred at each broadcast.
+    Disable buffer broadcasting to keep per-process queues.
+    """
+
     def __init__(self, queue_size: int, position_wise: bool, dim: int, seq_len: Optional[int] = None) -> None:
         super().__init__()
         self.queue_size = queue_size

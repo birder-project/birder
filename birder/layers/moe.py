@@ -468,9 +468,9 @@ class SigmoidTopKRouter(nn.Module):
 
     @torch.no_grad()  # type: ignore[untyped-decorator]
     def update_expert_bias(self, expert_load: torch.Tensor) -> None:
-        expert_load = expert_load.to(self.expert_bias)
+        expert_load = expert_load.to(device=self.expert_bias.device, dtype=torch.float32)
         update_direction = torch.sign(expert_load.mean() - expert_load)
-        self.expert_bias.add_(update_direction, alpha=self.bias_update_speed)
+        self.expert_bias.add_(update_direction.to(self.expert_bias.dtype), alpha=self.bias_update_speed)
 
         # Expert selection is invariant to a shared bias offset.
         # Remove it so non-zero-sum sign updates cannot accumulate an unbounded common mode.

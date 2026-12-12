@@ -24,7 +24,7 @@ This will display a comprehensive list of all options and their descriptions, en
 - **Image resizing**: Option to resize images to a specified maximum dimension while maintaining aspect ratio
 - **Image format conversion**: Ability to convert images to WebP, PNG, or JPEG formats when resizing
 - **Split management**: Support for creating and appending different dataset splits (e.g., training, validation)
-- **Empty-image filtering**: Option to skip images without annotations via `--drop-empty`
+- **Empty-image filtering**: Option to skip images without annotations or with crowd annotations only, via `--drop-empty`
 
 If no resize is specified, images are archived as-is when the format already matches, or converted to the requested format otherwise. When resize is defined, images are resized and re-encoded to the requested format.
 

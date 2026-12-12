@@ -818,7 +818,7 @@ class LW_DETR(DetectionBaseNet):
 
     def _get_num_boxes(self, targets: list[dict[str, torch.Tensor]], device: torch.device) -> torch.Tensor:
         num_boxes = sum(len(target["labels"]) for target in targets) * self.group_detr
-        num_boxes = torch.as_tensor(num_boxes, dtype=torch.float, device=device)
+        num_boxes = torch.as_tensor(num_boxes, dtype=torch.float32, device=device)
         if training_utils.is_dist_available_and_initialized() is True:
             torch.distributed.all_reduce(num_boxes)
 

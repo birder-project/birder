@@ -530,10 +530,10 @@ class YOLO_v3(DetectionBaseNet):
                 scale_local_anchors = local_anchor_indices[mask]
 
                 # Compute grid coordinates
-                grid_x = (scale_box_centers[:, 0] / stride_w).clamp(0, W - 1)
-                grid_y = (scale_box_centers[:, 1] / stride_h).clamp(0, H - 1)
-                gi = grid_x.long()
-                gj = grid_y.long()
+                grid_x = scale_box_centers[:, 0] / stride_w
+                grid_y = scale_box_centers[:, 1] / stride_h
+                gi = grid_x.long().clamp(0, W - 1)
+                gj = grid_y.long().clamp(0, H - 1)
 
                 # Target offsets (relative to grid cell)
                 tx = (grid_x - gi.float()).to(dtype)
@@ -631,8 +631,8 @@ class YOLO_v3(DetectionBaseNet):
                 anchor_w = anchors_scale[assignment_indices[:, 1], 0]
                 anchor_h = anchors_scale[assignment_indices[:, 1], 1]
                 target_wh = assignment_targets[:, 2:4]
-                image_h = H * stride_h
-                image_w = W * stride_w
+                image_h = H * stride_h.float()
+                image_w = W * stride_w.float()
                 box_loss_scale = 2.0 - (
                     (torch.exp(target_wh[:, 0]) * anchor_w) * (torch.exp(target_wh[:, 1]) * anchor_h)
                 ) / (image_w * image_h)

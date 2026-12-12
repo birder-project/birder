@@ -139,23 +139,24 @@ class iBOTLoss(nn.Module):
 
     @torch.no_grad()  # type: ignore[untyped-decorator]
     def update_center(self, teacher_embedding: torch.Tensor, teacher_features: torch.Tensor) -> None:
-        embedding_center = torch.sum(teacher_embedding, dim=0, keepdim=True)
+        # Center statistics are kept in float32, low precision EMA updates round away
+        embedding_center = torch.sum(teacher_embedding, dim=0, keepdim=True, dtype=torch.float32)
         if training_utils.is_dist_available_and_initialized() is False:
             embedding_center = embedding_center / (len(teacher_embedding))
         else:
             dist.all_reduce(embedding_center)
             embedding_center = embedding_center / (len(teacher_embedding) * dist.get_world_size())
 
-        self.center = self.center * self.center_momentum + embedding_center * (1 - self.center_momentum)
+        self.center = self.center.float() * self.center_momentum + embedding_center * (1 - self.center_momentum)
 
-        features_center = torch.sum(teacher_features.mean(1), dim=0, keepdim=True)
+        features_center = torch.sum(teacher_features.mean(1, dtype=torch.float32), dim=0, keepdim=True)
         if training_utils.is_dist_available_and_initialized() is False:
             features_center = features_center / (len(teacher_features))
         else:
             dist.all_reduce(features_center)
             features_center = features_center / (len(teacher_features) * dist.get_world_size())
 
-        self.center2 = self.center2 * self.center_momentum2 + features_center * (1 - self.center_momentum2)
+        self.center2 = self.center2.float() * self.center_momentum2 + features_center * (1 - self.center_momentum2)
 
 
 class iBOTHead(DINOHead):
@@ -218,6 +219,11 @@ class iBOTHead(DINOHead):
             x2 = None
 
         return (x1, x2)
+
+    def cancel_last_layer_gradients(self) -> None:
+        # Freeze both the embedding and the patch prototype layers (same as upstream "last_layer" name matching)
+        self.last_layer.zero_grad()
+        self.last_layer2.zero_grad()
 
 
 class iBOT(SSLBaseNet):

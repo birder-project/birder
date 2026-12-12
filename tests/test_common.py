@@ -7,6 +7,7 @@ import tempfile
 import typing
 import unittest
 from collections import OrderedDict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -547,6 +548,52 @@ class TestTrainingUtils(unittest.TestCase):
         self.assertEqual(samples[1023], 511)
         self.assertEqual(samples[1024], 0)
         self.assertEqual(samples[1025], 0)
+
+    def test_infinite_sampler_with_dataloader(self) -> None:
+        dataset = list(range(16))
+        batch_size = 4
+        batches_per_epoch = 10  # 2.5 passes per virtual epoch
+
+        def consume(begin_epoch: int, num_epochs: int) -> list[int]:
+            sampler = training_utils.InfiniteSampler(dataset, shuffle=True, seed=0)
+            loader = torch.utils.data.DataLoader(
+                dataset, batch_size=batch_size, sampler=sampler, num_workers=2, prefetch_factor=2
+            )
+            sampler.set_start_sample((begin_epoch - 1) * batches_per_epoch * batch_size)
+            train_iter = iter(loader)
+            stream = []
+            for _ in range(num_epochs * batches_per_epoch):
+                stream.extend(next(train_iter).tolist())
+
+            return stream
+
+        full = consume(begin_epoch=1, num_epochs=4)
+        passes = [tuple(full[i : i + len(dataset)]) for i in range(0, len(full), len(dataset))]
+        self.assertEqual(len(set(passes)), len(passes))
+        for p in passes:
+            self.assertEqual(sorted(p), dataset)
+
+        resumed = consume(begin_epoch=3, num_epochs=2)
+        self.assertEqual(resumed, full[2 * batches_per_epoch * batch_size :])
+
+    def test_infinite_samplers_start_sample(self) -> None:
+        # Starting at any sample (mid-pass, pass boundary, several passes in) must continue the same stream
+        dataset = list(range(10))
+        samplers: list[Callable[[], training_utils.InfiniteSamplerBase]] = [
+            lambda: training_utils.InfiniteSampler(dataset, shuffle=True, seed=1),
+            lambda: training_utils.InfiniteDistributedSampler(dataset, num_replicas=3, rank=2, shuffle=True, seed=1),
+            lambda: training_utils.InfiniteRASampler(
+                dataset, num_replicas=3, rank=1, shuffle=True, seed=1, repetitions=3
+            ),
+        ]
+        for make_sampler in samplers:
+            full = list(itertools.islice(iter(make_sampler()), 60))
+            pass_len = len(make_sampler())
+            for start in (1, pass_len - 1, pass_len, 2 * pass_len + 3):
+                sampler = make_sampler()
+                sampler.set_start_sample(start)
+                resumed = list(itertools.islice(iter(sampler), 60 - start))
+                self.assertEqual(resumed, full[start:], f"{type(sampler).__name__} start={start}")
 
     def test_optimizer_parameter_groups(self) -> None:
         def expand_parameter_groups(
@@ -1293,6 +1340,67 @@ class TestTrainingUtils(unittest.TestCase):
         loss.backward()
         grad_norm = training_utils.get_grad_norm(model.parameters())
         self.assertGreater(grad_norm, 0.0)
+
+    def test_lerp_bf16_stochastic_rounding(self) -> None:
+        ulp = 2**-7  # bfloat16 spacing in [1, 2)
+
+        # Weight 0 leaves the tensors unchanged, weight 1 copies bfloat16 targets exactly
+        tensor = torch.randn(64, 32).to(torch.bfloat16)
+        target = torch.randn(64, 32).to(torch.bfloat16)
+        original = tensor.clone()
+        training_utils.lerp_bf16_stochastic_rounding_([tensor], [target], 0.0)
+        torch.testing.assert_close(tensor, original, rtol=0, atol=0)
+        training_utils.lerp_bf16_stochastic_rounding_([tensor], [target], 1.0)
+        torch.testing.assert_close(tensor, target, rtol=0, atol=0)
+
+        # Each value rounds to one of its two bfloat16 neighbors, never further away
+        tensor = torch.ones(4096, dtype=torch.bfloat16)
+        target = torch.full((4096,), 1.0 + ulp, dtype=torch.bfloat16)
+        training_utils.lerp_bf16_stochastic_rounding_([tensor], [target], 0.3)
+        self.assertTrue(torch.logical_or(tensor == 1.0, tensor == 1.0 + ulp).all())
+
+        # Multiple tensors across chunks (including one larger than a chunk), with float32 targets
+        shapes = [(3, 5), (100,), (2, 3, 4), (7,), (1,)]
+        tensors = [torch.zeros(shape, dtype=torch.bfloat16) for shape in shapes]
+        targets = [torch.full(shape, 2.0 * (i + 1)) for i, shape in enumerate(shapes)]
+        training_utils.lerp_bf16_stochastic_rounding_(tensors, targets, 0.5, chunk_numel=16)
+        for i, (tensor, shape) in enumerate(zip(tensors, shapes)):
+            self.assertEqual(tensor.size(), torch.Size(shape))
+            self.assertEqual(tensor.dtype, torch.bfloat16)
+            torch.testing.assert_close(tensor, torch.full(shape, float(i + 1), dtype=torch.bfloat16), rtol=0, atol=0)
+
+        # Empty input is a no-op
+        training_utils.lerp_bf16_stochastic_rounding_([], [], 0.5)
+
+    def test_ema_update(self) -> None:
+        # Floating point tensors follow the decay formula, non floating point tensors are copied
+        averaged = [torch.ones(3, 4), torch.tensor(1, dtype=torch.long)]
+        current = [torch.full((3, 4), 3.0), torch.tensor(7, dtype=torch.long)]
+        training_utils.ema_update_(averaged, current, 0.75)
+        torch.testing.assert_close(averaged[0], torch.full((3, 4), 0.75 * 1.0 + 0.25 * 3.0))
+        self.assertEqual(averaged[1].item(), 7)
+
+        # bfloat16 tensors use a plain lerp unless stochastic rounding is set
+        averaged = [torch.randn(64).to(torch.bfloat16), torch.randn(8)]
+        current = [torch.randn(64).to(torch.bfloat16), torch.randn(8)]
+        expected = [a.lerp(c, 0.1) for a, c in zip(averaged, current)]
+        training_utils.ema_update_(averaged, current, 0.9)
+        torch.testing.assert_close(averaged, expected, rtol=0, atol=0)
+
+        expected_bf16 = averaged[0].clone()
+        expected_fp32 = averaged[1].lerp(current[1], 0.1)
+        training_utils.lerp_bf16_stochastic_rounding_(
+            [expected_bf16], [current[0]], 0.1, generator=torch.Generator().manual_seed(0)
+        )
+        training_utils.ema_update_(
+            averaged, current, 0.9, stochastic_rounding=True, generator=torch.Generator().manual_seed(0)
+        )
+        torch.testing.assert_close(averaged[0], expected_bf16, rtol=0, atol=0)
+        torch.testing.assert_close(averaged[1], expected_fp32, rtol=0, atol=0)
+
+        # Zero decay copies the current tensors
+        training_utils.ema_update_(averaged, current, 0.0, stochastic_rounding=True)
+        torch.testing.assert_close(averaged, current, rtol=0, atol=0)
 
     def test_linear_scheduler(self) -> None:
         schedule = training_utils.linear_scheduler(base_value=0.0, final_value=1.0, total_steps=8, anneal_end_step=3)

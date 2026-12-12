@@ -363,7 +363,6 @@ class RTMDet(DetectionBaseNet):
         assert self.config is not None, "must set config"
 
         self.num_classes = self.num_classes - 1
-        self.strides = (8, 16, 32)
         self.score_thresh = 0.001
         self.nms_thresh = 0.65
         self.detections_per_img = 300
@@ -372,6 +371,10 @@ class RTMDet(DetectionBaseNet):
         fpn_width: int = self.config["fpn_width"]
         num_csp_blocks: int = self.config["num_csp_blocks"]
         exp_on_reg: bool = self.config["exp_on_reg"]
+
+        # Last three pyramid levels
+        max_stride = self.backbone.max_stride
+        self.strides = (max_stride // 4, max_stride // 2, max_stride)
 
         self.backbone.return_channels = self.backbone.return_channels[-3:]
         self.backbone.return_stages = self.backbone.return_stages[-3:]

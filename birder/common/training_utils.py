@@ -1,3 +1,5 @@
+# pylint: disable=too-many-lines
+
 import argparse
 import contextlib
 import json
@@ -27,6 +29,7 @@ import torch.amp
 import torch.distributed as dist
 import torch.utils.data.distributed
 from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
+from torch.distributed.tensor import DTensor
 from torchvision.ops import FrozenBatchNorm2d
 
 from birder.common import fs_ops
@@ -36,6 +39,7 @@ from birder.data.collators.naflex import NaFlexBatchSpec
 from birder.data.transforms.classification import get_rgb_stats
 from birder.data.transforms.classification import training_preset
 from birder.data.transforms.naflex import training_preset as naflex_training_preset
+from birder.layers import NormBase
 from birder.optim import Lamb
 from birder.optim import Lars
 from birder.scheduler import CooldownLR
@@ -73,6 +77,26 @@ def configure_torch_compiler(args: argparse.Namespace) -> None:
 # Data Sampling
 ###############################################################################
 
+_INDEX_CHUNK_SIZE = 65536
+
+
+def _iter_shard(
+    indices: torch.Tensor, rank: int, num_replicas: int, stop: int, repetitions: int = 1, start: int = 0
+) -> Iterator[int]:
+    """
+    Yield positions [start, stop) of this rank's share of the indices
+
+    The share is the sequence with each index repeated `repetitions` times, wrap-padded as needed,
+    taking every num_replicas-th element starting at rank. It is computed in bounded chunks, so memory
+    stays at the size of `indices` regardless of the number of replicas and repetitions.
+    """
+
+    period = indices.numel() * repetitions
+    for chunk_start in range(start, stop, _INDEX_CHUNK_SIZE):
+        positions = torch.arange(chunk_start, min(chunk_start + _INDEX_CHUNK_SIZE, stop)) * num_replicas + rank
+        positions.remainder_(period).div_(repetitions, rounding_mode="floor")
+        yield from indices[positions].tolist()
+
 
 class RASampler(torch.utils.data.Sampler):
     """
@@ -108,22 +132,11 @@ class RASampler(torch.utils.data.Sampler):
             # Deterministically shuffle based on epoch
             g = torch.Generator()
             g.manual_seed(self.seed + self.epoch)
-            indices = torch.randperm(len(self.dataset), generator=g).tolist()
+            indices = torch.randperm(len(self.dataset), generator=g)
         else:
-            indices = list(range(len(self.dataset)))
+            indices = torch.arange(len(self.dataset))
 
-        # Add extra samples to make it evenly divisible
-        indices = [ele for ele in indices for _ in range(self.repetitions)]
-        if len(indices) < self.total_size:
-            indices += indices[: (self.total_size - len(indices))]
-        else:
-            indices = indices[: self.total_size]
-
-        # Shard by rank
-        indices = indices[self.rank : self.total_size : self.num_replicas]
-        assert len(indices) == self.num_samples
-
-        yield from indices[: self.num_selected_samples]
+        yield from _iter_shard(indices, self.rank, self.num_replicas, self.num_selected_samples, self.repetitions)
 
     def __len__(self) -> int:
         return self.num_selected_samples
@@ -132,85 +145,87 @@ class RASampler(torch.utils.data.Sampler):
         self.epoch = epoch
 
 
-class InfiniteSampler(torch.utils.data.Sampler):
+class InfiniteSamplerBase(torch.utils.data.Sampler):
+    """
+    Base class for infinite samplers, the stream is a sequence of passes over the dataset
+
+    Pass k is shuffled with seed + k, so the stream is a deterministic function of the seed.
+    Each pass is this rank's share of the (repeated, padded) permutation, see _iter_shard().
+    Use set_start_sample() before creating the iterator to start the stream at a given position
+    (e.g. when resuming training).
+    """
+
+    def __init__(
+        self, dataset: Sized, shuffle: bool, seed: int, num_replicas: int = 1, rank: int = 0, repetitions: int = 1
+    ) -> None:
+        super().__init__()
+        self.dataset = dataset
+        self.shuffle = shuffle
+        self.seed = seed
+        self.num_replicas = num_replicas
+        self.rank = rank
+        self.repetitions = repetitions
+        self.num_samples = int(math.ceil(len(self.dataset) * float(repetitions) / self.num_replicas))
+        self.total_size = self.num_samples * self.num_replicas
+        self.start_sample = 0
+
+    def _dataset_indices(self, pass_idx: int) -> torch.Tensor:
+        if self.shuffle is True:
+            g = torch.Generator()
+            g.manual_seed(self.seed + pass_idx)
+            return torch.randperm(len(self.dataset), generator=g)
+
+        return torch.arange(len(self.dataset))
+
+    def __iter__(self) -> Iterator[int]:
+        if self.num_samples == 0:
+            return
+
+        pass_idx, offset = divmod(self.start_sample, self.num_samples)
+        while True:
+            yield from _iter_shard(
+                self._dataset_indices(pass_idx),
+                self.rank,
+                self.num_replicas,
+                self.num_samples,
+                self.repetitions,
+                start=offset,
+            )
+
+            logger.debug(f"{type(self).__name__} finished pass {pass_idx}")
+            pass_idx += 1
+            offset = 0
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+    def set_start_sample(self, start_sample: int) -> None:
+        """
+        Set the number of samples (per rank) to skip at the start of the stream, takes effect on the next __iter__
+        """
+
+        self.start_sample = start_sample
+
+
+class InfiniteSampler(InfiniteSamplerBase):
     """
     Infinite sampler that loops indefinitely over the dataset
     """
 
     def __init__(self, dataset: Sized, shuffle: bool, seed: int = 0) -> None:
-        super().__init__()
-        self.dataset = dataset
-        self.shuffle = shuffle
-        self.seed = seed
-        self.epoch = 0
-
-    def __iter__(self) -> Iterator[int]:
-        g = torch.Generator()
-        while True:
-            if self.shuffle is True:
-                g.manual_seed(self.seed + self.epoch)
-                indices = torch.randperm(len(self.dataset), generator=g).tolist()
-            else:
-                indices = list(range(len(self.dataset)))
-
-            yield from indices
-
-            logger.debug(f"InfiniteSampler finished epoch {self.epoch}")
-            self.epoch += 1
-
-    def __len__(self) -> int:
-        return len(self.dataset)
-
-    def set_epoch(self, epoch: int) -> None:
-        self.epoch = epoch
+        super().__init__(dataset, shuffle=shuffle, seed=seed)
 
 
-class InfiniteDistributedSampler(torch.utils.data.Sampler):
+class InfiniteDistributedSampler(InfiniteSamplerBase):
     """
     Infinite distributed sampler that keeps a continuous shuffled stream per rank
     """
 
     def __init__(self, dataset: Sized, num_replicas: int, rank: int, shuffle: bool, seed: int = 0) -> None:
-        super().__init__()
-        self.dataset = dataset
-        self.num_replicas = num_replicas
-        self.rank = rank
-        self.shuffle = shuffle
-        self.seed = seed
-        self.epoch = 0
-        self.num_samples = int(math.ceil(len(self.dataset) / self.num_replicas))
-        self.total_size = self.num_samples * self.num_replicas
-
-    def __iter__(self) -> Iterator[int]:
-        g = torch.Generator()
-        while True:
-            if self.shuffle is True:
-                g.manual_seed(self.seed + self.epoch)
-                indices = torch.randperm(len(self.dataset), generator=g).tolist()
-            else:
-                indices = list(range(len(self.dataset)))
-
-            if len(indices) < self.total_size:
-                indices += indices[: (self.total_size - len(indices))]
-            else:
-                indices = indices[: self.total_size]
-
-            indices = indices[self.rank : self.total_size : self.num_replicas]
-            assert len(indices) == self.num_samples
-
-            yield from indices
-
-            logger.debug(f"InfiniteDistributedSampler finished epoch {self.epoch}")
-            self.epoch += 1
-
-    def __len__(self) -> int:
-        return self.num_samples
-
-    def set_epoch(self, epoch: int) -> None:
-        self.epoch = epoch
+        super().__init__(dataset, shuffle=shuffle, seed=seed, num_replicas=num_replicas, rank=rank)
 
 
-class InfiniteRASampler(torch.utils.data.Sampler):
+class InfiniteRASampler(InfiniteSamplerBase):
     """
     Infinite version of the repeated augmentation sampler
     """
@@ -218,46 +233,9 @@ class InfiniteRASampler(torch.utils.data.Sampler):
     def __init__(
         self, dataset: Sized, num_replicas: int, rank: int, shuffle: bool, seed: int = 0, repetitions: int = 3
     ) -> None:
-        super().__init__()
-        self.dataset = dataset
-        self.num_replicas = num_replicas
-        self.rank = rank
-        self.epoch = 0
-        self.num_samples = int(math.ceil(len(self.dataset) * float(repetitions) / self.num_replicas))
-        self.total_size = self.num_samples * self.num_replicas
-        self.shuffle = shuffle
-        self.seed = seed
-        self.repetitions = repetitions
-
-    def __iter__(self) -> Iterator[int]:
-        g = torch.Generator()
-        while True:
-            if self.shuffle is True:
-                g.manual_seed(self.seed + self.epoch)
-                indices = torch.randperm(len(self.dataset), generator=g).tolist()
-            else:
-                indices = list(range(len(self.dataset)))
-
-            indices = [ele for ele in indices for _ in range(self.repetitions)]
-            if len(indices) < self.total_size:
-                indices += indices[: (self.total_size - len(indices))]
-            else:
-                indices = indices[: self.total_size]
-
-            # Shard by rank
-            indices = indices[self.rank : self.total_size : self.num_replicas]
-            assert len(indices) == self.num_samples
-
-            yield from indices
-
-            logger.debug(f"InfiniteRASampler finished epoch {self.epoch}")
-            self.epoch += 1
-
-    def __len__(self) -> int:
-        return self.num_samples
-
-    def set_epoch(self, epoch: int) -> None:
-        self.epoch = epoch
+        super().__init__(
+            dataset, shuffle=shuffle, seed=seed, num_replicas=num_replicas, rank=rank, repetitions=repetitions
+        )
 
 
 ###############################################################################
@@ -265,21 +243,197 @@ class InfiniteRASampler(torch.utils.data.Sampler):
 ###############################################################################
 
 
+@torch.no_grad()  # type: ignore[untyped-decorator]
+def lerp_bf16_stochastic_rounding_(
+    tensors: Sequence[torch.Tensor],
+    targets: Sequence[torch.Tensor],
+    weight: float,
+    generator: Optional[torch.Generator] = None,
+    chunk_numel: int = 2**22,
+) -> None:
+    """
+    In-place linear interpolation of bfloat16 tensors towards targets with stochastic rounding
+
+    The interpolation is computed in float32 and rounded to bfloat16 by adding random bits below the
+    bfloat16 mantissa before truncating, so each value rounds away from zero with probability equal to
+    the discarded fraction. Updates far below bfloat16 resolution (e.g. an EMA with decay ~0.9999) then
+    accumulate in expectation instead of rounding away.
+
+    Tensors are flattened and processed in chunks to bound the transient float32 memory
+    and keep the number of kernel launches low.
+
+    NaN values are not guaranteed to be preserved, depending on their bit pattern a NaN may be rounded to zero.
+    Non-finite values are not guarded, callers should check for them where it matters.
+
+    Parameters
+    ----------
+    tensors
+        bfloat16 tensors to update in-place, all on a single device.
+    targets
+        Tensors to interpolate towards, matching tensors in shape (any floating point dtype), on the same device.
+    weight
+        Interpolation weight, the update is tensor + weight * (target - tensor).
+    generator
+        Random number generator for the rounding, if not set use the global RNG.
+        The same seed reproduces the same rounding only on identical device types.
+    chunk_numel
+        Maximum number of elements processed together, larger tensors are split.
+    """
+
+    def _update_chunk(chunk_tensors: list[torch.Tensor], chunk_targets: list[torch.Tensor]) -> None:
+        x = torch.concat([t.reshape(-1) for t in chunk_tensors]).float()
+        x.lerp_(torch.concat([t.reshape(-1) for t in chunk_targets]).float(), weight)
+
+        # bfloat16 is the upper 16 bits of float32: add random lower bits, then truncate them
+        bits = x.view(torch.int32)
+        bits.add_(torch.randint(0, 1 << 16, bits.size(), dtype=torch.int32, device=bits.device, generator=generator))
+        bits.bitwise_and_(-(1 << 16))
+
+        x_split = x.split([t.numel() for t in chunk_tensors])
+        torch._foreach_copy_(chunk_tensors, [xs.view_as(t) for xs, t in zip(x_split, chunk_tensors)])
+
+    def _split_by_numel(tensor: torch.Tensor) -> list[torch.Tensor]:
+        # Split by shape only, so equal shapes split into matching views regardless of memory layout
+        if tensor.numel() <= chunk_numel:
+            return [tensor]
+
+        row_numel = tensor.numel() // tensor.size(0)
+        if row_numel <= chunk_numel:
+            return list(tensor.split(chunk_numel // row_numel))
+
+        return [view for row in tensor.unbind(0) for view in _split_by_numel(row)]
+
+    chunk_tensors: list[torch.Tensor] = []
+    chunk_targets: list[torch.Tensor] = []
+    numel = 0
+    for tensor, target in zip(tensors, targets, strict=True):
+        if tensor.dtype != torch.bfloat16:
+            raise ValueError(f"Expected bfloat16 tensors, got {tensor.dtype}")
+        if tensor.size() != target.size():
+            raise ValueError(f"Shape mismatch between tensor {tensor.size()} and target {target.size()}")
+
+        for tensor_view, target_view in zip(_split_by_numel(tensor), _split_by_numel(target), strict=True):
+            if numel > 0 and numel + tensor_view.numel() > chunk_numel:
+                _update_chunk(chunk_tensors, chunk_targets)
+                chunk_tensors = []
+                chunk_targets = []
+                numel = 0
+
+            chunk_tensors.append(tensor_view)
+            chunk_targets.append(target_view)
+            numel += tensor_view.numel()
+
+    if len(chunk_tensors) > 0:
+        _update_chunk(chunk_tensors, chunk_targets)
+
+
+@torch.no_grad()  # type: ignore[untyped-decorator]
+def ema_update_(
+    averaged: Sequence[torch.Tensor],
+    current: Sequence[torch.Tensor],
+    decay: float,
+    stochastic_rounding: bool = False,
+    generator: Optional[torch.Generator] = None,
+) -> None:
+    """
+    In-place exponential moving average update, averaged = decay * averaged + (1 - decay) * current
+
+    Floating point tensors are updated with a fused linear interpolation. When stochastic_rounding is set,
+    bfloat16 tensors are updated with lerp_bf16_stochastic_rounding_ instead, so updates below bfloat16
+    resolution are not lost. Other tensors (e.g. BatchNorm num_batches_tracked) are copied.
+    A zero decay copies all tensors directly.
+
+    Sharded tensors (DTensor, e.g. FSDP parameters) are updated through their local shards, so averaged and
+    current must be sharded identically.
+
+    Parameters
+    ----------
+    averaged
+        Averaged tensors to update in-place.
+    current
+        Current tensors, matching averaged in shape, dtype and device.
+    decay
+        Decay of the moving average.
+    stochastic_rounding
+        Use stochastic rounding for bfloat16 tensors.
+    generator
+        Random number generator for the stochastic rounding, if not set use the global RNG.
+    """
+
+    sr_averaged: list[torch.Tensor] = []
+    sr_current: list[torch.Tensor] = []
+    lerp_averaged: list[torch.Tensor] = []
+    lerp_current: list[torch.Tensor] = []
+    copy_averaged: list[torch.Tensor] = []
+    copy_current: list[torch.Tensor] = []
+    for avg, cur in zip(averaged, current, strict=True):
+        if isinstance(avg, DTensor) is True:
+            # In-place writes to the local shard update the sharded tensor
+            avg = avg.to_local()
+            cur = cur.to_local()
+
+        if avg.size() != cur.size():
+            raise ValueError(f"Shape mismatch, got {avg.size()} and {cur.size()}")
+
+        if decay == 0.0 or (avg.is_floating_point() is False and avg.is_complex() is False):
+            # A plain copy, no interpolation or rounding needed
+            copy_averaged.append(avg)
+            copy_current.append(cur)
+        elif stochastic_rounding is True and avg.dtype == torch.bfloat16:
+            sr_averaged.append(avg)
+            sr_current.append(cur)
+        else:
+            lerp_averaged.append(avg)
+            lerp_current.append(cur)
+
+    if len(sr_averaged) > 0:
+        lerp_bf16_stochastic_rounding_(sr_averaged, sr_current, 1.0 - decay, generator=generator)
+    if len(lerp_averaged) > 0:
+        torch._foreach_lerp_(lerp_averaged, lerp_current, 1.0 - decay)
+    if len(copy_averaged) > 0:
+        torch._foreach_copy_(copy_averaged, copy_current)
+
+
 class ExponentialMovingAverage(torch.optim.swa_utils.AveragedModel):
     """
     Maintains moving averages of model parameters using an exponential decay
+
+    When stochastic_rounding is set, bfloat16 parameters and buffers are updated with stochastic rounding,
+    see ema_update_. The rounding uses a private generator per device seeded with seed, so the global RNG
+    is untouched and replicas with identical weights (e.g. DDP ranks) stay in sync.
+
+    The averaged model must keep the dtype of the source model, mixed dtypes are not supported.
 
     See: "Averaging Weights Leads to Wider Optima and Better Generalization"
     https://arxiv.org/abs/1803.05407
     """
 
-    def __init__(self, model: torch.nn.Module, decay: float, device: torch.device) -> None:
-        def ema_avg(
-            avg_model_param: torch.nn.Parameter, model_param: torch.nn.Parameter, _num_averaged: int
-        ) -> torch.Tensor:
-            return decay * avg_model_param + (1 - decay) * model_param
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        decay: float,
+        device: torch.device,
+        stochastic_rounding: bool = False,
+        seed: int = 0,
+    ) -> None:
+        generators: dict[torch.device, torch.Generator] = {}
 
-        super().__init__(model, device, ema_avg, use_buffers=True)
+        def ema_avg(
+            averaged_params: Sequence[torch.Tensor], model_params: Sequence[torch.Tensor], _num_averaged: torch.Tensor
+        ) -> None:
+            generator = None
+            if stochastic_rounding is True:
+                param_device = averaged_params[0].device
+                if param_device not in generators:
+                    generators[param_device] = torch.Generator(device=param_device).manual_seed(seed)
+
+                generator = generators[param_device]
+
+            ema_update_(
+                averaged_params, model_params, decay, stochastic_rounding=stochastic_rounding, generator=generator
+            )
+
+        super().__init__(model, device, multi_avg_fn=ema_avg, use_buffers=True)
 
 
 def ema_model(args: argparse.Namespace, net: torch.nn.Module, device: torch.device) -> ExponentialMovingAverage:
@@ -293,7 +447,13 @@ def ema_model(args: argparse.Namespace, net: torch.nn.Module, device: torch.devi
     adjust = args.world_size * args.batch_size * args.grad_accum_steps * args.model_ema_steps / args.epochs
     alpha = 1.0 - args.model_ema_decay
     alpha = min(1.0, alpha * adjust)
-    model_ema = ExponentialMovingAverage(net, device=device, decay=1.0 - alpha)
+    model_ema = ExponentialMovingAverage(
+        net,
+        device=device,
+        decay=1.0 - alpha,
+        stochastic_rounding=args.no_model_ema_stochastic_rounding is False,
+        seed=(args.seed or 0) + (args.resume_epoch or 0),
+    )
 
     return model_ema
 
@@ -524,6 +684,7 @@ def optimizer_parameter_groups(
         torch.nn.RMSNorm,
         torch.nn.modules.instancenorm._InstanceNorm,
         torch.nn.LocalResponseNorm,
+        NormBase,
     )
 
     block_group_regex = getattr(model, "block_group_regex", None)
@@ -642,6 +803,7 @@ def optimizer_parameter_groups(
                         d = {
                             "params": p,
                             "weight_decay": wd,
+                            "wd_scheduled": False,  # Explicit weight decay, kept fixed by weight decay schedules
                             "lr_scale": lr_scale,  # Used only for reference/debugging
                         }
 
@@ -660,14 +822,17 @@ def optimizer_parameter_groups(
             if is_custom_key is False:
                 if norm_weight_decay is not None and isinstance(module, norm_classes):
                     wd = norm_weight_decay
+                    wd_scheduled = False
                 else:
                     wd = weight_decay
+                    wd_scheduled = True
 
                 # Apply custom layer weight decay (substring matching)
                 if custom_layer_weight_decay is not None:
                     for layer_name_key, custom_wd_value in custom_layer_weight_decay.items():
                         if layer_name_key in target_name:
                             wd = custom_wd_value
+                            wd_scheduled = False
                             break
 
                 # Calculate lr_scale (from layer_decay/backbone_layer_decay or custom_layer_lr_scale)
@@ -686,6 +851,7 @@ def optimizer_parameter_groups(
                 d = {
                     "params": p,
                     "weight_decay": wd,
+                    "wd_scheduled": wd_scheduled,  # Base weight decay, follows weight decay schedules
                     "lr_scale": lr_scale,  # Used only for reference/debugging
                 }
 
@@ -711,11 +877,12 @@ def optimizer_parameter_groups(
     # Coalesce parameters with identical optimizer settings. Keeping the first occurrence
     # of each settings tuple makes group order stable, while appending preserves parameter
     # order within each group.
-    merged_params: dict[tuple[Optional[float], float, float], dict[str, Any]] = {}
+    merged_params: dict[tuple[Optional[float], float, bool, float], dict[str, Any]] = {}
     for param_group in params:
         group_key = (
             param_group.get("lr"),
             param_group["weight_decay"],
+            param_group["wd_scheduled"],
             param_group["lr_scale"],
         )
         if group_key not in merged_params:
@@ -754,6 +921,41 @@ def get_wd_custom_keys(args: argparse.Namespace) -> list[tuple[str, float]]:
 ###############################################################################
 # Components Setup
 ###############################################################################
+
+
+def reset_optimizer_states(
+    optimizer: torch.optim.Optimizer, model: torch.nn.Module, param_names: Sequence[str]
+) -> None:
+    """
+    Drop the optimizer states (e.g., Adam moments) of the given parameters, so they restart from fresh states
+
+    Used after loading an optimizer state for parameters replaced by a resize (see fs_ops.adjust_size_and_get_replaced).
+    Their parameter group, and so their learning rate and weight decay, is unchanged.
+    Parameter names are relative to the given model.
+    """
+
+    if len(param_names) == 0:
+        return
+
+    params = dict(unwrap_compiled_module(model).named_parameters())
+    for name in param_names:
+        optimizer.state.pop(params[name], None)
+
+    logger.info(f"Reset optimizer states of resized parameters: {', '.join(param_names)}")
+
+
+def apply_wd_schedule(optimizer: torch.optim.Optimizer, wd: float) -> None:
+    """
+    Set the scheduled weight decay on the parameter groups that follow the schedule
+
+    Only groups built from the base weight decay (marked "wd_scheduled" by optimizer_parameter_groups)
+    are updated. Groups with a custom weight decay (e.g., norm layers, biases or named layers)
+    keep their fixed value.
+    """
+
+    for param_group in optimizer.param_groups:
+        if param_group["wd_scheduled"] is True:
+            param_group["weight_decay"] = wd
 
 
 def get_optimizer(parameters: list[dict[str, Any]], l_rate: float, args: argparse.Namespace) -> torch.optim.Optimizer:
@@ -1028,12 +1230,17 @@ def get_samplers(
             validation_sampler = torch.utils.data.distributed.DistributedSampler(validation_dataset, shuffle=False)
 
     else:
+        if ra_sampler is True:
+            raise ValueError("Repeated Augmentation (--ra-sampler) requires distributed training")
+
         if infinite is True:
             train_sampler = InfiniteSampler(training_dataset, shuffle=True, seed=seed)
         else:
-            generator = torch.Generator()
-            generator.manual_seed(seed)
-            train_sampler = torch.utils.data.RandomSampler(training_dataset, generator=generator)
+            # A single replica shuffles the whole dataset without padding, and the order of each epoch
+            # derives from seed + epoch (set_epoch), so resumed runs continue the epoch sequence
+            train_sampler = torch.utils.data.distributed.DistributedSampler(
+                training_dataset, num_replicas=1, rank=0, shuffle=True, seed=seed
+            )
 
         if validation_dataset is None:
             validation_sampler = None
@@ -1104,7 +1311,7 @@ class SmoothedValue:
         self.window_size = window_size
         self.deque: deque[torch.Tensor | float] = deque(maxlen=window_size)
         self.total: torch.Tensor | float = 0.0
-        self.count: int = 0
+        self.count: float = 0.0
 
     def clear(self) -> None:
         self.deque.clear()
@@ -1114,6 +1321,9 @@ class SmoothedValue:
     def update(self, value: torch.Tensor | float, n: int = 1) -> None:
         self.deque.append(value)
         self.count += n
+        if isinstance(value, torch.Tensor):
+            value = value.float()  # Low precision sums stop growing once the total is large
+
         self.total += value * n
 
     def synchronize_between_processes(self, device: torch.device, op: dist.ReduceOp = dist.ReduceOp.AVG) -> None:
@@ -1126,7 +1336,7 @@ class SmoothedValue:
         t = torch.concat([count, total, tensor_deque], dim=0)
         dist.barrier()
         dist.all_reduce(t, op=op)
-        self.count = round(t[0].cpu().item())
+        self.count = t[0].cpu().item()  # The average can be fractional when ranks have different counts
         self.total = t[1]
         self.deque = deque(list(t[2:]), maxlen=self.window_size)
 
@@ -1474,7 +1684,8 @@ def init_training(
         torch.backends.cudnn.benchmark = True
 
     if args.seed is not None:
-        set_random_seeds(args.seed)
+        # Offset by rank, otherwise all ranks draw the same augmentations, masks, stochastic depth, etc.
+        set_random_seeds(args.seed + args.rank)
 
     if args.non_interactive is True or is_global_primary(args) is False:
         disable_tqdm = True
@@ -1598,18 +1809,36 @@ def cosine_scheduler(
     return schedule.tolist()  # type: ignore[no-any-return]
 
 
+def _lr_batch_ratio(args: argparse.Namespace) -> float:
+    ratio: float = args.batch_size * args.grad_accum_steps * args.world_size / args.lr_scale
+    if args.lr_scale_type == "sqrt":
+        ratio = ratio**0.5
+
+    return ratio
+
+
 def scale_lr(args: argparse.Namespace) -> float:
     lr: float = args.lr
     logger.debug(f"Learning rate before scaling: {lr}")
     if args.lr_scale is not None:
-        ratio = args.batch_size * args.grad_accum_steps * args.world_size / args.lr_scale
-        if args.lr_scale_type == "sqrt":
-            ratio = ratio**0.5
-
-        lr = lr * ratio
+        lr = lr * _lr_batch_ratio(args)
         logger.info(f"Adjusted learning rate to: {lr}")
 
     return lr
+
+
+def scale_optional_lr(args: argparse.Namespace, lr: Optional[float]) -> Optional[float]:
+    """
+    Scale an optional absolute learning rate (e.g., --bias-lr or --backbone-lr) like the base learning rate
+    """
+
+    if lr is None or args.lr_scale is None:
+        return lr
+
+    scaled_lr = lr * _lr_batch_ratio(args)
+    logger.info(f"Adjusted learning rate {lr} to: {scaled_lr}")
+
+    return scaled_lr
 
 
 def log_git_info() -> None:

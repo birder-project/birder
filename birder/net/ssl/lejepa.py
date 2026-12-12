@@ -83,29 +83,30 @@ class SIGReg(nn.Module):
 
     def forward(self, proj: torch.Tensor) -> torch.Tensor:
         # Compute in float32
-        proj = proj.float()
+        with torch.amp.autocast(proj.device.type, enabled=False):
+            proj = proj.float()
 
-        directions = self._sample_directions(proj)
+            directions = self._sample_directions(proj)
 
-        # [V, B, num_slices]
-        x_proj = proj @ directions
+            # [V, B, num_slices]
+            x_proj = proj @ directions
 
-        # [V, B, num_slices, num_knots]
-        x_t = x_proj.unsqueeze(-1) * self.t
-        cos_mean = x_t.cos().mean(dim=-3)
-        sin_mean = x_t.sin().mean(dim=-3)
+            # [V, B, num_slices, num_knots]
+            x_t = x_proj.unsqueeze(-1) * self.t
+            cos_mean = x_t.cos().mean(dim=-3)
+            sin_mean = x_t.sin().mean(dim=-3)
 
-        if training_utils.is_dist_available_and_initialized() is True:
-            world_size = dist.get_world_size()
-            cos_mean = funcol.all_reduce(cos_mean, reduceOp="sum", group=dist.group.WORLD) / world_size
-            sin_mean = funcol.all_reduce(sin_mean, reduceOp="sum", group=dist.group.WORLD) / world_size
-        else:
-            world_size = 1
+            if training_utils.is_dist_available_and_initialized() is True:
+                world_size = dist.get_world_size()
+                cos_mean = funcol.all_reduce(cos_mean, reduceOp="sum", group=dist.group.WORLD) / world_size
+                sin_mean = funcol.all_reduce(sin_mean, reduceOp="sum", group=dist.group.WORLD) / world_size
+            else:
+                world_size = 1
 
-        err = (cos_mean - self.phi_gaussian).square() + sin_mean.square()
-        statistic = (err @ self.weights) * (proj.size(-2) * world_size)
+            err = (cos_mean - self.phi_gaussian).square() + sin_mean.square()
+            statistic = (err @ self.weights) * (proj.size(-2) * world_size)
 
-        return statistic.mean()
+            return statistic.mean()
 
 
 class LeJEPA(SSLBaseNet):

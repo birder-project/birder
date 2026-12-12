@@ -736,7 +736,7 @@ class RoIHeads(nn.Module):
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
         if targets is not None:
             for t in targets:
-                floating_point_types = (torch.float, torch.double, torch.half)
+                floating_point_types = (torch.float16, torch.float32, torch.float64)
                 if t["boxes"].dtype not in floating_point_types:
                     raise TypeError(f"target boxes must of float type, instead got {t['boxes'].dtype}")
                 if t["labels"].dtype != torch.int64:

@@ -137,7 +137,12 @@ def show_det_iterator(args: argparse.Namespace) -> None:
             )
         else:
             dataset = make_wds_detection_dataset(
-                wds_path, dataset_size=dataset_size, shuffle=True, transform=transform, label_remap=label_remap
+                wds_path,
+                dataset_size=dataset_size,
+                shuffle=True,
+                transform=transform,
+                label_remap=label_remap,
+                drop_crowds=args.mode == "training",
             )
 
     else:

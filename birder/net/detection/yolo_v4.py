@@ -615,10 +615,10 @@ class YOLO_v4(DetectionBaseNet):
                 scale_labels = labels[box_indices]
 
                 # Compute grid coordinates
-                grid_x = (scale_box_centers[:, 0] / stride_w).clamp(0, W - 1)
-                grid_y = (scale_box_centers[:, 1] / stride_h).clamp(0, H - 1)
-                gi = grid_x.long()
-                gj = grid_y.long()
+                grid_x = scale_box_centers[:, 0] / stride_w
+                grid_y = scale_box_centers[:, 1] / stride_h
+                gi = grid_x.long().clamp(0, W - 1)
+                gj = grid_y.long().clamp(0, H - 1)
 
                 # Target offsets (relative to grid cell)
                 tx = (grid_x - gi.float()).to(dtype)
@@ -744,8 +744,8 @@ class YOLO_v4(DetectionBaseNet):
                 t_y = (t_ty + grid_y) * stride_h
                 t_w = torch.exp(t_tw) * anchor_w
                 t_h = torch.exp(t_th) * anchor_h
-                image_h = H * stride_h
-                image_w = W * stride_w
+                image_h = H * stride_h.float()
+                image_w = W * stride_w.float()
 
                 # Convert center-wh to x1y1x2y2
                 pred_boxes = torch.stack([p_x - p_w / 2, p_y - p_h / 2, p_x + p_w / 2, p_y + p_h / 2], dim=1)

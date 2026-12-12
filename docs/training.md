@@ -81,6 +81,7 @@ Most networks train more effectively with growing resolution and augmentation as
 - [MicroViT v1](#microvit-v1)
 - [MicroViT v2](#microvit-v2)
 - [MnasNet](#mnasnet)
+- [Mobile iFormer](#mobile-iformer)
 - [MobileNet v1](#mobilenet-v1)
 - [MobileNet v2](#mobilenet-v2)
 - [MobileNet v3](#mobilenet-v3)
@@ -1636,6 +1637,44 @@ torchrun --nproc_per_node=2 train.py --network mnasnet_0_5 --batch-size 256 --lr
 
 ```sh
 torchrun --nproc_per_node=2 train.py --network mnasnet_1_0 --batch-size 256 --lr 0.5 --wd 0.00002 --norm-wd 0 --lr-scheduler cosine --lr-cosine-min 5e-6 --epochs 200 --warmup-epochs 5 --size 256 --aug-level 6 --smoothing-alpha 0.1 --mixup-alpha 0.2
+```
+
+### Mobile iFormer
+
+#### Mobile iFormer: Tiny
+
+```sh
+torchrun --nproc_per_node=2 train.py --network mobile_iformer_t --batch-size 256 --opt adamw --lr 0.001 --wd 0.05 --norm-wd 0 --lr-scheduler cosine --lr-cosine-min 1e-7 --epochs 300 --warmup-epochs 20 --model-ema --size 256 --aug-level 8 --smoothing-alpha 0.1 --mixup-alpha 0.8 --cutmix --fast-matmul --compile
+```
+
+#### Mobile iFormer: Small
+
+```sh
+torchrun --nproc_per_node=2 train.py --network mobile_iformer_s --batch-size 256 --opt adamw --lr 0.001 --wd 0.05 --norm-wd 0 --lr-scheduler cosine --lr-cosine-min 1e-7 --epochs 300 --warmup-epochs 20 --model-ema --size 256 --aug-level 8 --smoothing-alpha 0.1 --mixup-alpha 0.8 --cutmix --fast-matmul --compile
+```
+
+#### Mobile iFormer: Medium
+
+```sh
+torchrun --nproc_per_node=2 train.py --network mobile_iformer_m --batch-size 256 --opt adamw --lr 0.001 --wd 0.05 --norm-wd 0 --lr-scheduler cosine --lr-cosine-min 1e-7 --epochs 300 --warmup-epochs 20 --model-ema --size 256 --aug-level 8 --smoothing-alpha 0.1 --mixup-alpha 0.8 --cutmix --amp --compile
+```
+
+#### Mobile iFormer: Large
+
+```sh
+torchrun --nproc_per_node=2 train.py --network mobile_iformer_l --batch-size 128 --grad-accum-steps 2 --opt adamw --lr 0.001 --wd 0.05 --norm-wd 0 --lr-scheduler cosine --lr-cosine-min 1e-7 --epochs 300 --warmup-epochs 20 --model-ema --size 256 --aug-level 8 --smoothing-alpha 0.1 --mixup-alpha 0.8 --cutmix --amp --compile
+```
+
+#### Mobile iFormer: Large 2
+
+```sh
+torchrun --nproc_per_node=2 train.py --network mobile_iformer_l2 --batch-size 128 --grad-accum-steps 2 --opt adamw --lr 0.001 --wd 0.05 --norm-wd 0 --lr-scheduler cosine --lr-cosine-min 1e-7 --epochs 300 --warmup-epochs 20 --model-ema --size 256 --aug-level 8 --smoothing-alpha 0.1 --mixup-alpha 0.8 --cutmix --amp --compile
+```
+
+#### Mobile iFormer: Huge
+
+```sh
+torchrun --nproc_per_node=2 train.py --network mobile_iformer_h --batch-size 64 --grad-accum-steps 4 --opt adamw --lr 0.002 --wd 0.05 --norm-wd 0 --lr-scheduler cosine --lr-cosine-min 1e-7 --epochs 300 --warmup-epochs 20 --model-ema --size 256 --aug-level 8 --smoothing-alpha 0.1 --mixup-alpha 0.8 --cutmix --amp --compile
 ```
 
 ### MobileNet v1

@@ -303,7 +303,7 @@ class TestMSDAKernel(unittest.TestCase):
                     self.assertTrue(gradient.is_contiguous())
                     self.assertTrue(torch.isfinite(gradient).all().item())
 
-    def test_standard_matches_reference(self) -> None:  # pylint: disable=too-many-locals
+    def test_standard_matches_reference(self) -> None:
         device = torch.device("cuda")
         im2col_step = 2  # Batch size 3 exercises the remainder batch.
         generator = torch.Generator(device=device).manual_seed(1)
@@ -411,7 +411,7 @@ class TestMSDAKernel(unittest.TestCase):
                     self.assertTrue(gradient.is_contiguous())
                     self.assertTrue(torch.isfinite(gradient).all().item())
 
-    def test_packed_matches_reference(self) -> None:  # pylint: disable=too-many-locals
+    def test_packed_matches_reference(self) -> None:
         device = torch.device("cuda")
         im2col_step = 2  # Batch size 3 exercises the remainder batch.
         generator = torch.Generator(device=device).manual_seed(3)
@@ -734,7 +734,7 @@ class TestSoftNMSKernel(unittest.TestCase):
                 torch.testing.assert_close(scores, scores_before, rtol=0, atol=0)
                 torch.testing.assert_close(class_ids, class_ids_before, rtol=0, atol=0)
 
-    def test_matches_reference(self) -> None:  # pylint: disable=too-many-locals
+    def test_matches_reference(self) -> None:
         sigma = 0.5
         score_threshold = 0.3
         boxes_values = (

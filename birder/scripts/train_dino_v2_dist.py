@@ -5,6 +5,7 @@ Paper "DINOv2: Learning Robust Visual Features without Supervision", https://arx
 """
 
 import argparse
+import itertools
 import logging
 import math
 import sys
@@ -23,10 +24,12 @@ import torch
 import torchinfo
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
+from torchvision.datasets.folder import IMG_EXTENSIONS
 from tqdm import tqdm
 
 from birder.common import cli
 from birder.common import fs_ops
+from birder.common import fsdp_utils
 from birder.common import training_cli
 from birder.common import training_utils
 from birder.common.lib import format_duration
@@ -144,6 +147,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             "head_bottleneck_dim": args.head_bottleneck_dim,
             "ibot_separate_head": args.ibot_separate_head,
             "ibot_out_dim": args.ibot_out_dim,
+            "image_embedding_norm": args.image_embedding_norm,
         },
     )
     teacher = DINOv2Teacher(
@@ -156,6 +160,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             "head_bottleneck_dim": args.head_bottleneck_dim,
             "ibot_separate_head": args.ibot_separate_head,
             "ibot_out_dim": args.ibot_out_dim,
+            "image_embedding_norm": args.teacher_image_embedding_norm,
         },
     )
     teacher.eval()
@@ -210,6 +215,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     net.to(device, dtype=model_dtype)
     if args.freeze_bn is True:
         student = training_utils.freeze_batchnorm2d(student)
+        student_backbone_ema = training_utils.freeze_batchnorm2d(student_backbone_ema)
         teacher = training_utils.freeze_batchnorm2d(teacher)
     elif args.sync_bn is True and args.distributed is True:
         student = torch.nn.SyncBatchNorm.convert_sync_batchnorm(student)
@@ -217,6 +223,14 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
 
     # There is no backpropagation through the teacher
     net["teacher"].requires_grad_(False)
+
+    # Same seed on all ranks keeps the EMA replicas identical (on identical device types),
+    # the resume epoch offset gives each resumed session a fresh rounding stream
+    ema_stochastic_rounding = args.no_ema_stochastic_rounding is False
+    ema_generator: Optional[torch.Generator] = None
+    if ema_stochastic_rounding is True:
+        ema_seed = (args.seed or 0) + (args.resume_epoch or 0)
+        ema_generator = torch.Generator(device=device).manual_seed(ema_seed)
 
     if args.fast_matmul is True or args.amp is True:
         torch.set_float32_matmul_precision("high")
@@ -284,7 +298,9 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             if args.wds_size is not None:
                 dataset_size = args.wds_size
         else:
-            wds_path, dataset_size = prepare_wds_args(args.data_path[0], args.wds_size, device)
+            wds_path, dataset_size = prepare_wds_args(
+                args.data_path[0], args.wds_size, device, select_suffix=IMG_EXTENSIONS
+            )
 
         training_dataset = make_wds_dataset(
             wds_path,
@@ -390,9 +406,11 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         custom_keys_weight_decay=custom_keys_weight_decay,
         custom_layer_weight_decay=args.custom_layer_wd,
         layer_decay=args.layer_decay,
+        backbone_layer_decay=args.backbone_layer_decay,
         layer_decay_min_scale=args.layer_decay_min_scale,
         layer_decay_no_opt_scale=args.layer_decay_no_opt_scale,
-        bias_lr=args.bias_lr,
+        bias_lr=training_utils.scale_optional_lr(args, args.bias_lr),
+        backbone_prefix="student.backbone",
         custom_layer_lr_scale=args.custom_layer_lr_scale,
     )
 
@@ -474,6 +492,9 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         no_sync_cm = student.no_sync
         student_without_ddp = student.module
 
+        # The EMA backbone is not wrapped by DDP, start all ranks from rank 0's copy
+        fsdp_utils.sync_module_states(student_backbone_ema)
+
     model_to_save = net
     if teacher_compile_flag is True and hasattr(model_to_save["teacher"], "_orig_mod") is True:
         model_to_save["teacher"] = model_to_save["teacher"]._orig_mod
@@ -496,7 +517,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             net_for_info,
             device=device,
             input_data={
-                "x": torch.rand(sample_shape),
+                "x": torch.rand(sample_shape, dtype=model_dtype),
                 "n_crops": sample_shape[0] // 2,
                 "upper_bound": upper_bound,
                 "mask_indices_list": mask_indices_list,
@@ -538,7 +559,6 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
 
             def update_moe_expert_biases(expert_loads: torch.Tensor) -> None:
                 moe_model.update_moe_expert_biases(expert_loads)
-                student_backbone_ema.update_moe_expert_biases(expert_loads)
 
     return_moe_training_output = moe_spec is not None and moe_spec.requires_training_output is True
 
@@ -547,6 +567,8 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     #
     track_extended_metrics = not args.no_extended_metrics
     if virtual_epoch_mode is True:
+        # Continue the sampler stream from where the previous run stopped (per rank)
+        train_sampler.set_start_sample((begin_epoch - 1) * epoch_num_batches * batch_size)
         train_iter = iter(training_loader)
 
     running_loss = training_utils.SmoothedValue()
@@ -591,7 +613,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             ibot_patch_loss.set_queue_active(queue_active)
             logger.debug(f"Sinkhorn queue active: {queue_active}")
 
-        if args.distributed is True or virtual_epoch_mode is True:
+        if virtual_epoch_mode is False:
             train_sampler.set_epoch(epoch)
 
         epoch_first_step = (epoch - 1) * epoch_num_batches
@@ -772,6 +794,10 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
                             student_without_ddp.ibot_head.cancel_last_layer_gradients()
 
             if optimizer_update is True:
+                if wd_schedule is not None:
+                    wd = wd_schedule[global_iter]
+                    training_utils.apply_wd_schedule(optimizer, wd)
+
                 if scaler is not None:
                     if args.clip_grad_norm is not None:
                         scaler.unscale_(optimizer)
@@ -794,22 +820,18 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
                 if step_update is True:
                     scheduler.step()
 
-            if optimizer_update is True:
                 # EMA update for the student backbone
-                with torch.no_grad():
-                    m = 0.999
-                    torch._foreach_lerp_(
-                        list(student_backbone_ema.parameters()),
-                        list(student_without_ddp.backbone.parameters()),
-                        weight=1 - m,
-                    )
-
-                # Weight decay update
-                if wd_schedule is not None:
-                    wd = wd_schedule[global_iter]
-                    for param_group in optimizer.param_groups:
-                        if param_group["weight_decay"] > 0:
-                            param_group["weight_decay"] = wd
+                training_utils.ema_update_(
+                    list(itertools.chain(student_backbone_ema.parameters(), student_backbone_ema.buffers())),
+                    list(
+                        itertools.chain(
+                            student_without_ddp.backbone.parameters(), student_without_ddp.backbone.buffers()
+                        )
+                    ),
+                    0.999,
+                    stochastic_rounding=ema_stochastic_rounding,
+                    generator=ema_generator,
+                )
 
             # Statistics
             running_loss.update(ssl_loss.detach())
@@ -1085,6 +1107,12 @@ def get_args_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--teacher-epoch", type=int, metavar="N", help="load teacher weights from selected epoch")
+    parser.add_argument(
+        "--teacher-image-embedding-norm",
+        default=False,
+        action="store_true",
+        help="apply LayerNorm to teacher image embeddings before the DINO head, must match the teacher training",
+    )
     parser.add_argument("--dino-loss-weight", type=float, default=1.0, help="weight for the DINO loss component")
     parser.add_argument("--dino-out-dim", type=int, default=65536, help="dimensionality of the DINO head output")
     parser.add_argument("--head-bottleneck-dim", type=int, default=256, help="dimensionality of heads output")
@@ -1097,6 +1125,12 @@ def get_args_parser() -> argparse.ArgumentParser:
         "--ibot-separate-head", default=False, action="store_true", help="use separate head for iBOT loss computation"
     )
     parser.add_argument("--ibot-out-dim", type=int, default=65536, help="dimensionality of the iBOT head output")
+    parser.add_argument(
+        "--image-embedding-norm",
+        default=False,
+        action="store_true",
+        help="apply LayerNorm to image embeddings before the DINO head and KoLeo loss",
+    )
     parser.add_argument(
         "--warmup-teacher-temp",
         type=float,
@@ -1143,13 +1177,19 @@ def get_args_parser() -> argparse.ArgumentParser:
         help="disable extended metrics (prototype/patch agreement, target entropy, center drift)",
     )
     parser.add_argument(
+        "--no-ema-stochastic-rounding",
+        default=False,
+        action="store_true",
+        help="disable stochastic rounding of bfloat16 EMA updates (updates below bfloat16 resolution are lost)",
+    )
+    parser.add_argument(
         "--moe-training",
         default=False,
         action="store_true",
         help="enable MoE training behavior, including auxiliary balancing losses and expert-bias updates",
     )
     training_cli.add_optimization_args(parser)
-    training_cli.add_lr_wd_args(parser, wd_end=True)
+    training_cli.add_lr_wd_args(parser, wd_end=True, backbone_layer_decay=True)
     training_cli.add_lr_scheduler_args(parser)
     training_cli.add_training_schedule_args(parser, default_epochs=200)
     training_cli.add_batch_norm_args(parser)
@@ -1178,6 +1218,10 @@ def validate_args(args: argparse.Namespace) -> None:
     # Script specific checks
     if registry.exists(args.network, task=Task.IMAGE_CLASSIFICATION, net_type=MaskedTokenRetentionMixin) is False:
         raise cli.ValidationError(f"--network {args.network} not supported, see list-models tool for available options")
+    if args.layer_decay is not None:
+        raise cli.ValidationError(
+            "--layer-decay cannot be used with the composite DINO v2 distillation model, use --backbone-layer-decay"
+        )
     if registry.exists(args.teacher, task=Task.IMAGE_CLASSIFICATION, net_type=MaskedTokenRetentionMixin) is False:
         raise cli.ValidationError(f"--teacher {args.teacher} not supported, see list-models tool for available options")
     if args.moe_training is True:

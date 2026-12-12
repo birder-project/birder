@@ -4,6 +4,7 @@ https://arxiv.org/abs/2212.07525
 """
 
 import argparse
+import itertools
 import logging
 import math
 import sys
@@ -23,6 +24,7 @@ import torch.amp
 import torchinfo
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
+from torchvision.datasets.folder import IMG_EXTENSIONS
 from tqdm import tqdm
 
 from birder.common import cli
@@ -142,12 +144,27 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     elif args.sync_bn is True and args.distributed is True:
         net = torch.nn.SyncBatchNorm.convert_sync_batchnorm(net)
 
+    # Each rank averages its own BatchNorm running statistics into the teacher
+    # if args.distributed is True and any(
+    #     isinstance(m, torch.nn.modules.batchnorm._BatchNorm) and not isinstance(m, torch.nn.SyncBatchNorm)
+    #     for m in net.backbone.modules()
+    # ):
+    #     logger.warning("Teacher BatchNorm statistics may differ slightly across ranks")
+
     if args.fast_matmul is True or args.amp is True:
         torch.set_float32_matmul_precision("high")
 
     # There is no backpropagation through the teacher
     for p in net.ema_backbone.parameters():
         p.requires_grad_(False)
+
+    # Same seed on all ranks keeps the teacher replicas identical (on identical device types),
+    # the resume epoch offset gives each resumed session a fresh rounding stream
+    teacher_stochastic_rounding = args.no_teacher_stochastic_rounding is False
+    teacher_ema_generator: Optional[torch.Generator] = None
+    if teacher_stochastic_rounding is True:
+        teacher_seed = (args.seed or 0) + (args.resume_epoch or 0)
+        teacher_ema_generator = torch.Generator(device=device).manual_seed(teacher_seed)
 
     if args.grad_checkpointing is True:
         net.backbone.set_grad_checkpointing(
@@ -198,7 +215,9 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             if args.wds_size is not None:
                 dataset_size = args.wds_size
         else:
-            wds_path, dataset_size = prepare_wds_args(args.data_path[0], args.wds_size, device)
+            wds_path, dataset_size = prepare_wds_args(
+                args.data_path[0], args.wds_size, device, select_suffix=IMG_EXTENSIONS
+            )
 
         training_dataset = make_wds_dataset(
             wds_path,
@@ -305,7 +324,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         layer_decay=args.layer_decay,
         layer_decay_min_scale=args.layer_decay_min_scale,
         layer_decay_no_opt_scale=args.layer_decay_no_opt_scale,
-        bias_lr=args.bias_lr,
+        bias_lr=training_utils.scale_optional_lr(args, args.bias_lr),
         custom_layer_lr_scale=args.custom_layer_lr_scale,
     )
 
@@ -398,7 +417,10 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         summary = torchinfo.summary(
             net_for_info,
             device=device,
-            input_data={"src": torch.rand(sample_shape), "masks": mask_generator(batch_size * args.clone_batch)},
+            input_data={
+                "src": torch.rand(sample_shape, dtype=model_dtype),
+                "masks": mask_generator(batch_size * args.clone_batch),
+            },
             dtypes=[model_dtype],
             col_names=["input_size", "output_size", "kernel_size", "num_params"],
             depth=4,
@@ -428,7 +450,6 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     if args.moe_training is True:
         unwrapped_net = training_utils.unwrap_compiled_module(net_without_ddp)
         moe_model = unwrapped_net.backbone
-        moe_teacher_model = unwrapped_net.ema_backbone
         moe_spec = get_moe_spec(moe_model)
         if moe_spec is None:
             raise cli.ValidationError("--moe-training requires a backbone with MoE support")
@@ -438,7 +459,6 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
 
             def update_moe_expert_biases(expert_loads: torch.Tensor) -> None:
                 moe_model.update_moe_expert_biases(expert_loads)
-                moe_teacher_model.update_moe_expert_biases(expert_loads)
 
     return_moe_training_output = moe_spec is not None and moe_spec.requires_training_output is True
 
@@ -447,6 +467,8 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     #
     optimizer_step = (begin_epoch - 1) * optimizer_steps_per_epoch
     if virtual_epoch_mode is True:
+        # Continue the sampler stream from where the previous run stopped (per rank)
+        train_sampler.set_start_sample((begin_epoch - 1) * epoch_num_batches * batch_size)
         train_iter = iter(training_loader)
 
     running_loss = training_utils.SmoothedValue()
@@ -465,7 +487,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         if running_moe_aux_loss is not None:
             running_moe_aux_loss.clear()
 
-        if args.distributed is True or virtual_epoch_mode is True:
+        if virtual_epoch_mode is False:
             train_sampler.set_epoch(epoch)
 
         progress = tqdm(
@@ -545,17 +567,20 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
                 if step_update is True:
                     scheduler.step()
 
-            if optimizer_update is True:
                 optimizer_step += 1
 
                 # EMA update for the teacher
-                with torch.no_grad():
-                    m = momentum_schedule[optimizer_step]
-                    torch._foreach_lerp_(
-                        list(net_without_ddp.ema_backbone.parameters()),
-                        list(net_without_ddp.backbone.parameters()),
-                        weight=1 - m,
-                    )
+                training_utils.ema_update_(
+                    list(
+                        itertools.chain(
+                            net_without_ddp.ema_backbone.parameters(), net_without_ddp.ema_backbone.buffers()
+                        )
+                    ),
+                    list(itertools.chain(net_without_ddp.backbone.parameters(), net_without_ddp.backbone.buffers())),
+                    momentum_schedule[optimizer_step],
+                    stochastic_rounding=teacher_stochastic_rounding,
+                    generator=teacher_ema_generator,
+                )
 
             # Statistics
             running_loss.update(data2vec2_loss.detach())
@@ -757,6 +782,12 @@ def get_args_parser() -> argparse.ArgumentParser:
         "--momentum-teacher-anneal-end-step",
         type=int,
         help="optimizer step at which teacher momentum reaches its final value",
+    )
+    parser.add_argument(
+        "--no-teacher-stochastic-rounding",
+        default=False,
+        action="store_true",
+        help="disable stochastic rounding of bfloat16 teacher EMA updates (updates below bfloat16 resolution are lost)",
     )
     parser.add_argument(
         "--moe-training",

@@ -21,6 +21,7 @@ from birder.layers.moe import SoftMoE_FFN
 from birder.layers.moe import VMoE_FFN
 from birder.layers.moe import group_experts
 from birder.layers.moe import ungroup_experts
+from birder.layers.norm import NormBase
 
 __all__ = [
     "QuickGELU",
@@ -46,4 +47,5 @@ __all__ = [
     "VMoE_FFN",
     "group_experts",
     "ungroup_experts",
+    "NormBase",
 ]

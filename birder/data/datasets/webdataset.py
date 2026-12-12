@@ -1,5 +1,6 @@
 import logging
 import os
+import random
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Iterator
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 WDS_SHUFFLE_SIZE = int(os.environ.get("WDS_SHUFFLE_SIZE", 4000))
 WDS_INITIAL_SIZE = int(os.environ.get("WDS_INITIAL_SIZE", 1000))
+WDS_SHARD_SHUFFLE_SIZE = 500
 
 WDSImageDecoder = Callable[[str, bytes], Any]
 WDSImageDecoderSpec = ImageLoaderName | WDSImageDecoder
@@ -86,6 +88,65 @@ def get_wds_num_shards(dataset: wds.DataPipeline) -> int:
     return len(dataset.pipeline[0])
 
 
+def _base_seed() -> int:
+    worker_info = torch.utils.data.get_worker_info()
+    if worker_info is not None:
+        return worker_info.seed  # type: ignore[no-any-return]
+
+    return torch.initial_seed()  # type: ignore[no-any-return]
+
+
+class ShuffledWorkerSplitter:
+    """
+    WebDataset worker splitter that also shuffles the shards assigned to the worker
+
+    The built-in WebDataset shard shuffle reseeds with a seed fixed at construction on every pass,
+    so each worker reads its shards in the same order every epoch. With fixed-length epochs, the same
+    trailing shards are then skipped every epoch.
+
+    The seed here combines the DataLoader worker seed, which PyTorch draws from the torch RNG on every
+    non-persistent loader iteration, with a pass counter that advances on every pipeline pass. Shard order
+    therefore changes every epoch for persistent workers, non-persistent workers and the main process,
+    while remaining reproducible with a fixed torch seed.
+    """
+
+    def __init__(self, bufsize: int, initial: int = 100) -> None:
+        self.bufsize = bufsize
+        self.initial = initial
+        self.passes = 0
+
+    def __call__(self, src: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+        rng = random.Random(f"{_base_seed()}:{self.passes}")
+        self.passes += 1
+        yield from wds.shuffle(self.bufsize, self.initial, rng=rng)(wds.split_by_worker(src))
+
+
+class SeededShuffle:
+    """
+    Sample-level shuffle with a deterministic generator per worker and pipeline pass
+
+    WebDataset's shuffle seeds itself from the process id and time when no generator is given,
+    so sample order is not reproducible with a fixed seed. Seeded like ShuffledWorkerSplitter.
+    """
+
+    def __init__(self, bufsize: int, initial: int = 100) -> None:
+        self.bufsize = bufsize
+        self.initial = initial
+        self.passes = 0
+
+    def __call__(self, src: Iterable[Any]) -> Iterator[Any]:
+        rng = random.Random(f"{_base_seed()}:samples:{self.passes}")
+        self.passes += 1
+        yield from wds.shuffle(self.bufsize, self.initial, rng=rng)(src)
+
+
+def _wds_workersplitter(shuffle: bool) -> Callable[[Iterable[dict[str, Any]]], Iterator[dict[str, Any]]]:
+    if shuffle is True:
+        return ShuffledWorkerSplitter(WDS_SHARD_SHUFFLE_SIZE)
+
+    return wds.split_by_worker  # type: ignore[no-any-return]
+
+
 def make_wds_dataset(
     wds_path: str | list[str],
     dataset_size: int,
@@ -100,13 +161,13 @@ def make_wds_dataset(
     shuffle_buffer_size: Optional[int] = None,
     shuffle_initial_size: Optional[int] = None,
 ) -> torch.utils.data.IterableDataset:
-    if shuffle is True:
-        shardshuffle = 500
-    else:
-        shardshuffle = False
-
     dataset = wds.WebDataset(
-        wds_path, shardshuffle=shardshuffle, nodesplitter=wds.split_by_node, cache_dir=cache_dir, empty_check=False
+        wds_path,
+        shardshuffle=False,
+        nodesplitter=wds.split_by_node,
+        workersplitter=_wds_workersplitter(shuffle),
+        cache_dir=cache_dir,
+        empty_check=False,
     )
     if shuffle is True:
         if shuffle_buffer_size is None:
@@ -115,7 +176,7 @@ def make_wds_dataset(
             shuffle_initial_size = WDS_INITIAL_SIZE
 
         logger.debug(f"Using buffer size of {shuffle_buffer_size} for shuffle with {shuffle_initial_size} initial size")
-        dataset = dataset.shuffle(shuffle_buffer_size, initial=shuffle_initial_size)
+        dataset = dataset.compose(SeededShuffle(shuffle_buffer_size, initial=shuffle_initial_size))
 
     return_keys = ["jpeg;jpg;png;webp"]
     if cls_key is not None:
@@ -144,19 +205,26 @@ def make_wds_dataset(
     return dataset
 
 
-def decode_detection_target(item: tuple[Any, ...], label_remap: Optional[dict[int, int]] = None) -> tuple[Any, ...]:
+def decode_detection_target(
+    item: tuple[Any, ...], label_remap: Optional[dict[int, int]] = None, drop_crowds: bool = False
+) -> tuple[Any, ...]:
     image = item[0]
     target = item[1]
     canvas_size = tuple(image.shape[-2:])
 
-    if len(target["boxes"]) > 0:
-        raw_labels = target["labels"]
+    raw_boxes = target["boxes"]
+    raw_labels = target["labels"]
+    if drop_crowds is True and "iscrowd" in target:
+        # Crowd annotations mark a group of objects, they are not trained on as regular objects
+        keep = [crowd == 0 for crowd in target["iscrowd"]]
+        raw_boxes = [box for box, k in zip(raw_boxes, keep) if k is True]
+        raw_labels = [label for label, k in zip(raw_labels, keep) if k is True]
+
+    if len(raw_boxes) > 0:
         if label_remap is not None:
             raw_labels = [label_remap[label] for label in raw_labels]
 
-        boxes = tv_tensors.BoundingBoxes(
-            target["boxes"], format=tv_tensors.BoundingBoxFormat.XYXY, canvas_size=canvas_size
-        )
+        boxes = tv_tensors.BoundingBoxes(raw_boxes, format=tv_tensors.BoundingBoxFormat.XYXY, canvas_size=canvas_size)
         labels = torch.tensor(raw_labels, dtype=torch.int64)
     else:
         boxes = tv_tensors.BoundingBoxes(
@@ -167,14 +235,22 @@ def decode_detection_target(item: tuple[Any, ...], label_remap: Optional[dict[in
     return (image, {"image_id": target["image_id"], "boxes": boxes, "labels": labels})
 
 
-def decode_detection_sample(item: tuple[Any, ...], label_remap: Optional[dict[int, int]] = None) -> tuple[Any, ...]:
+def decode_detection_sample(
+    item: tuple[Any, ...], label_remap: Optional[dict[int, int]] = None, drop_crowds: bool = False
+) -> tuple[Any, ...]:
     if len(item) == 4:
         sample_name = item[0] + "/" + item[1]
         image, target = decode_detection_target((item[2], item[3]), label_remap=label_remap)
+
+        # COCO evaluation metadata, area is in original-image units
+        for key, dtype in (("iscrowd", torch.int64), ("area", torch.float32)):
+            if key in item[3]:
+                target[key] = torch.tensor(item[3][key], dtype=dtype)
+
         orig_size = tuple(image.shape[-2:])
         return (sample_name, image, target, orig_size)
 
-    image, target = decode_detection_target(item, label_remap=label_remap)
+    image, target = decode_detection_target(item, label_remap=label_remap, drop_crowds=drop_crowds)
     orig_size = tuple(image.shape[-2:])
     return (image, target, orig_size)
 
@@ -258,11 +334,16 @@ def make_wds_mosaic_detection_dataset(
     logger.debug(f"Using buffer size of {shuffle_buffer_size} for shuffle with {shuffle_initial_size} initial size")
 
     dataset = wds.WebDataset(
-        wds_path, shardshuffle=500, nodesplitter=wds.split_by_node, cache_dir=cache_dir, empty_check=False
+        wds_path,
+        shardshuffle=False,
+        nodesplitter=wds.split_by_node,
+        workersplitter=_wds_workersplitter(True),
+        cache_dir=cache_dir,
+        empty_check=False,
     )
-    dataset = dataset.shuffle(shuffle_buffer_size, initial=shuffle_initial_size)
+    dataset = dataset.compose(SeededShuffle(shuffle_buffer_size, initial=shuffle_initial_size))
     dataset = dataset.decode(wds_rgb_decoder).to_tuple("jpeg;jpg;png;webp", "json")
-    dataset = dataset.map(lambda item: decode_detection_target(item, label_remap=label_remap))
+    dataset = dataset.map(lambda item: decode_detection_target(item, label_remap=label_remap, drop_crowds=True))
 
     mosaic_fn = mosaic_fixed_grid if mosaic_type == "fixed_grid" else mosaic_random_center
     buffer = WdsMosaicBuffer(
@@ -289,17 +370,21 @@ def make_wds_detection_dataset(
     samples_names: bool = False,
     return_orig_sizes: bool = False,
     label_remap: Optional[dict[int, int]] = None,
+    drop_crowds: bool = False,
     cache_dir: Optional[str] = None,
     shuffle_buffer_size: Optional[int] = None,
     shuffle_initial_size: Optional[int] = None,
 ) -> torch.utils.data.IterableDataset:
-    if shuffle is True:
-        shardshuffle = 500
-    else:
-        shardshuffle = False
+    if drop_crowds is True and samples_names is True:
+        raise ValueError("drop_crowds cannot be used with samples_names")
 
     dataset = wds.WebDataset(
-        wds_path, shardshuffle=shardshuffle, nodesplitter=wds.split_by_node, cache_dir=cache_dir, empty_check=False
+        wds_path,
+        shardshuffle=False,
+        nodesplitter=wds.split_by_node,
+        workersplitter=_wds_workersplitter(shuffle),
+        cache_dir=cache_dir,
+        empty_check=False,
     )
     if shuffle is True:
         if shuffle_buffer_size is None:
@@ -308,14 +393,14 @@ def make_wds_detection_dataset(
             shuffle_initial_size = WDS_INITIAL_SIZE
 
         logger.debug(f"Using buffer size of {shuffle_buffer_size} for shuffle with {shuffle_initial_size} initial size")
-        dataset = dataset.shuffle(shuffle_buffer_size, initial=shuffle_initial_size)
+        dataset = dataset.compose(SeededShuffle(shuffle_buffer_size, initial=shuffle_initial_size))
 
     return_keys = ["jpeg;jpg;png;webp", "json"]
     if samples_names is True:
         return_keys = ["__url__", "__key__"] + return_keys
 
     dataset = dataset.with_length(dataset_size, silent=True).decode(wds_rgb_decoder).to_tuple(*return_keys)
-    dataset = dataset.map(lambda item: decode_detection_sample(item, label_remap=label_remap))
+    dataset = dataset.map(lambda item: decode_detection_sample(item, label_remap=label_remap, drop_crowds=drop_crowds))
 
     if samples_names is True:
         if return_orig_sizes is True:
@@ -335,7 +420,7 @@ def wds_size(wds_path: str, device: torch.device, select_suffix: str | tuple[str
     dataset = wds.WebDataset(
         wds_path,
         shardshuffle=False,
-        select_files=lambda key_name: key_name.endswith(select_suffix),
+        select_files=lambda key_name: key_name.lower().endswith(select_suffix),
         nodesplitter=wds.split_by_node,
         empty_check=False,
     ).batched(64, collation_fn=None, partial=True)

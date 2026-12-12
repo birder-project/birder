@@ -21,12 +21,13 @@ from torch import nn
 from torchvision.ops import StochasticDepth
 
 from birder.layers import LayerScale2d
+from birder.layers import NormBase
 from birder.model_registry import registry
 from birder.net.base import DetectorBackbone
 from birder.net.base import staged_stochastic_depth_rates
 
 
-class ChannelsFirstLayerNorm(nn.Module):
+class ChannelsFirstLayerNorm(NormBase):
     """
     Channels first corresponds to inputs with shape (batch_size, channels, height, width)
     """

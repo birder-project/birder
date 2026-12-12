@@ -29,6 +29,7 @@ import torch.amp
 import torchinfo
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
+from torchvision.datasets.folder import IMG_EXTENSIONS
 from tqdm import tqdm
 
 from birder.common import cli
@@ -128,7 +129,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             "sim_coeff": args.sim_coeff,
             "std_coeff": args.std_coeff,
             "cov_coeff": args.cov_coeff,
-            "sync_batches": args.sync_bn,
+            "sync_batches": not args.no_sync_batches,
         },
     )
 
@@ -221,7 +222,9 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             if args.wds_size is not None:
                 dataset_size = args.wds_size
         else:
-            wds_path, dataset_size = prepare_wds_args(args.data_path[0], args.wds_size, device)
+            wds_path, dataset_size = prepare_wds_args(
+                args.data_path[0], args.wds_size, device, select_suffix=IMG_EXTENSIONS
+            )
 
         training_dataset = make_wds_dataset(
             wds_path,
@@ -346,7 +349,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         layer_decay=args.layer_decay,
         layer_decay_min_scale=args.layer_decay_min_scale,
         layer_decay_no_opt_scale=args.layer_decay_no_opt_scale,
-        bias_lr=args.bias_lr,
+        bias_lr=training_utils.scale_optional_lr(args, args.bias_lr),
         custom_layer_lr_scale=args.custom_layer_lr_scale,
     )
 
@@ -477,6 +480,8 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         if naflex_batch_processor is not None:
             naflex_batch_processor.set_epoch(begin_epoch)
 
+        # Continue the sampler stream from where the previous run stopped (per rank)
+        train_sampler.set_start_sample((begin_epoch - 1) * epoch_num_batches * batch_size)
         train_iter = iter(training_loader)
 
     running_loss = training_utils.SmoothedValue(window_size=64)
@@ -497,7 +502,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         if running_moe_aux_loss is not None:
             running_moe_aux_loss.clear()
 
-        if args.distributed is True or virtual_epoch_mode is True:
+        if virtual_epoch_mode is False:
             train_sampler.set_epoch(epoch)
 
         progress = tqdm(
@@ -766,6 +771,12 @@ def get_args_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sim-coeff", type=float, default=25.0, help="invariance regularization loss coefficient")
     parser.add_argument("--std-coeff", type=float, default=25.0, help="variance regularization loss coefficient")
     parser.add_argument("--cov-coeff", type=float, default=1.0, help="covariance regularization loss coefficient")
+    parser.add_argument(
+        "--no-sync-batches",
+        default=False,
+        action="store_true",
+        help="compute the variance and covariance terms per process instead of over all processes",
+    )
     parser.add_argument(
         "--moe-training",
         default=False,

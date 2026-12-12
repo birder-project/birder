@@ -32,10 +32,12 @@ import torch.nn.functional as F
 import torchinfo
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
+from torchvision.datasets.folder import IMG_EXTENSIONS
 from tqdm import tqdm
 
 from birder.common import cli
 from birder.common import fs_ops
+from birder.common import fsdp_utils
 from birder.common import training_cli
 from birder.common import training_utils
 from birder.common.lib import format_duration
@@ -228,7 +230,9 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             if args.wds_size is not None:
                 dataset_size = args.wds_size
         else:
-            wds_path, dataset_size = prepare_wds_args(args.data_path[0], args.wds_size, device)
+            wds_path, dataset_size = prepare_wds_args(
+                args.data_path[0], args.wds_size, device, select_suffix=IMG_EXTENSIONS
+            )
 
         training_dataset = make_wds_dataset(
             wds_path,
@@ -321,6 +325,10 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     # Loss criteria, optimizer, learning rate scheduler and training parameter groups
     #
 
+    # There is no backpropagation through the teacher
+    for p in target_encoder.parameters():
+        p.requires_grad_(False)
+
     # Learning rate scaling
     lr = training_utils.scale_lr(args)
 
@@ -334,9 +342,11 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         custom_keys_weight_decay=custom_keys_weight_decay,
         custom_layer_weight_decay=args.custom_layer_wd,
         layer_decay=args.layer_decay,
+        backbone_layer_decay=args.backbone_layer_decay,
         layer_decay_min_scale=args.layer_decay_min_scale,
         layer_decay_no_opt_scale=args.layer_decay_no_opt_scale,
-        bias_lr=args.bias_lr,
+        bias_lr=training_utils.scale_optional_lr(args, args.bias_lr),
+        backbone_prefix="encoder.backbone",
         custom_layer_lr_scale=args.custom_layer_lr_scale,
     )
 
@@ -398,9 +408,13 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     # Distributed (DDP)
     #
 
-    # There is no backpropagation through the teacher
-    for p in target_encoder.parameters():
-        p.requires_grad_(False)
+    # Same seed on all ranks keeps the teacher replicas identical (on identical device types),
+    # the resume epoch offset gives each resumed session a fresh rounding stream
+    teacher_stochastic_rounding = args.no_teacher_stochastic_rounding is False
+    teacher_ema_generator: Optional[torch.Generator] = None
+    if teacher_stochastic_rounding is True:
+        teacher_seed = (args.seed or 0) + (args.resume_epoch or 0)
+        teacher_ema_generator = torch.Generator(device=device).manual_seed(teacher_seed)
 
     encoder_without_ddp = encoder
     encoder_no_sync_cm = nullcontext
@@ -424,6 +438,9 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         predictor_no_sync_cm = predictor.no_sync
         encoder_without_ddp = encoder.module
         # predictor_without_ddp = predictor.module
+
+        # The teacher is not wrapped by DDP, start all ranks from rank 0's teacher
+        fsdp_utils.sync_module_states(target_encoder)
 
     model_to_save = net
     if args.compile is True and hasattr(model_to_save["target_encoder"], "_orig_mod") is True:
@@ -471,6 +488,8 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     # Training loop
     #
     if virtual_epoch_mode is True:
+        # Continue the sampler stream from where the previous run stopped (per rank)
+        train_sampler.set_start_sample((begin_epoch - 1) * epoch_num_batches * batch_size)
         train_iter = iter(training_loader)
 
     running_loss = training_utils.SmoothedValue()
@@ -483,14 +502,12 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         # Clear metrics
         running_loss.clear()
 
-        if args.distributed is True or virtual_epoch_mode is True:
+        if virtual_epoch_mode is False:
             train_sampler.set_epoch(epoch)
 
         if wd_schedule is not None:
             wd = wd_schedule[epoch - 1]
-            for param_group in optimizer.param_groups:
-                if param_group["weight_decay"] > 0:
-                    param_group["weight_decay"] = wd
+            training_utils.apply_wd_schedule(optimizer, wd)
 
             logger.info(f"Updated wd to: {wd}")
 
@@ -573,11 +590,14 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
                 if step_update is True:
                     scheduler.step()
 
-            if optimizer_update is True:
                 # EMA update for the target encoder
-                with torch.no_grad():
-                    m = momentum_schedule[global_iter]
-                    torch._foreach_lerp_(list(target_encoder.parameters()), list(encoder.parameters()), weight=1 - m)
+                training_utils.ema_update_(
+                    list(target_encoder.parameters()),
+                    list(encoder.parameters()),
+                    momentum_schedule[global_iter],
+                    stochastic_rounding=teacher_stochastic_rounding,
+                    generator=teacher_ema_generator,
+                )
 
             # Statistics
             running_loss.update(raw_loss.detach())
@@ -740,8 +760,14 @@ def get_args_parser() -> argparse.ArgumentParser:
     parser.add_argument("--predictor-embed-dim", type=int, default=384, help="predictor embedding dimension")
     parser.add_argument("--predictor-num-heads", type=int, default=12, help="predictor number of heads")
     parser.add_argument("--predictor-depth", type=int, default=12, help="predictor number of layers")
+    parser.add_argument(
+        "--no-teacher-stochastic-rounding",
+        default=False,
+        action="store_true",
+        help="disable stochastic rounding of bfloat16 teacher EMA updates (updates below bfloat16 resolution are lost)",
+    )
     training_cli.add_optimization_args(parser)
-    training_cli.add_lr_wd_args(parser, wd_end=True)
+    training_cli.add_lr_wd_args(parser, wd_end=True, backbone_layer_decay=True)
     training_cli.add_lr_scheduler_args(parser)
     training_cli.add_training_schedule_args(parser, default_epochs=300)
     training_cli.add_batch_norm_args(parser)
@@ -769,6 +795,10 @@ def validate_args(args: argparse.Namespace) -> None:
     # Script specific checks
     if registry.exists(args.network, task=Task.IMAGE_CLASSIFICATION, net_type=MaskedTokenOmissionMixin) is False:
         raise cli.ValidationError(f"--network {args.network} not supported, see list-models tool for available options")
+    if args.layer_decay is not None:
+        raise cli.ValidationError(
+            "--layer-decay cannot be used with the composite I-JEPA model, use --backbone-layer-decay"
+        )
 
 
 def args_from_dict(**kwargs: Any) -> argparse.Namespace:

@@ -62,6 +62,12 @@ def _convert_to_binary_annotations(dataset: CocoDetection) -> CocoDetection:
     return dataset
 
 
+def _remove_crowd_annotations(dataset: CocoDetection) -> None:
+    # Crowd annotations mark a group of objects, they are not trained on as regular objects
+    for img_id, anno in dataset.coco.imgToAnns.items():
+        dataset.coco.imgToAnns[img_id] = [obj for obj in anno if obj.get("iscrowd", 0) == 0]
+
+
 def _map_annotations_to_targets(dataset: CocoDetection, source_idx_to_target_idx: dict[int, int]) -> CocoDetection:
     for img_id in dataset.ids:
         ann_ids = dataset.coco.getAnnIds(imgIds=img_id, iscrowd=None)
@@ -261,6 +267,7 @@ class CocoTraining(CocoBase):
             transforms = _CocoDetectionTransform(transforms)
 
         super().__init__(root, ann_file, transforms=transforms)
+        _remove_crowd_annotations(self.dataset)
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, Any]:
         sample, labels = self.dataset[index]
@@ -273,6 +280,12 @@ class CocoInference(CocoBase):
         img_info = self.dataset.coco.loadImgs(coco_id)[0]
         path = img_info["file_name"]
         sample, labels = self.dataset[index]
+
+        # COCO evaluation metadata, area is in original-image units
+        annotations = self.dataset.coco.loadAnns(self.dataset.coco.getAnnIds(imgIds=coco_id))
+        for key, dtype in (("iscrowd", torch.int64), ("area", torch.float32)):
+            if all(key in annotation for annotation in annotations):
+                labels[key] = torch.tensor([annotation[key] for annotation in annotations], dtype=dtype)
 
         # Get original image size (height, width) before transforms
         orig_size = [img_info["height"], img_info["width"]]
@@ -295,6 +308,7 @@ class CocoMosaicTraining(CocoBase):
     ) -> None:
         dataset_transforms = _CocoDetectionTransform(None) if normalize_empty_targets is True else None
         super().__init__(root, ann_file, transforms=dataset_transforms)
+        _remove_crowd_annotations(self.dataset)
         self.transforms = transforms
         self.mosaic_transforms = mosaic_transforms
         self.output_size = output_size

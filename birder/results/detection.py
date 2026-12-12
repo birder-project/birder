@@ -38,6 +38,19 @@ def pairwise_iou(boxes1: torch.Tensor, boxes2: torch.Tensor) -> torch.Tensor:
     return iou
 
 
+def pairwise_coverage(boxes1: torch.Tensor, boxes2: torch.Tensor) -> torch.Tensor:
+    """
+    Fraction of each box in boxes1 that is covered by each box in boxes2
+    """
+
+    area1 = (boxes1[:, 2] - boxes1[:, 0]) * (boxes1[:, 3] - boxes1[:, 1])
+    width_height = torch.min(boxes1[:, None, 2:], boxes2[:, 2:]) - torch.max(boxes1[:, None, :2], boxes2[:, :2])
+    width_height.clamp_(min=0)
+    inter = width_height.prod(dim=2)
+
+    return inter / (area1[:, None] + 1e-8)
+
+
 class Results:
     """
     Detection result analysis class
@@ -62,7 +75,7 @@ class Results:
 
             # TorchMetrics requires empty targets to include correctly shaped tensors
             if "boxes" not in target:
-                target["boxes"] = torch.empty((0, 4), dtype=torch.float, device=torch.device("cpu"))
+                target["boxes"] = torch.empty((0, 4), dtype=torch.float32, device=torch.device("cpu"))
                 target["labels"] = torch.tensor([], dtype=torch.int64, device=torch.device("cpu"))
 
         if max_detection_thresholds is None:
@@ -188,6 +201,9 @@ class Results:
         """
         Compute the confusion matrix for detections using greedy IoU matching
 
+        Crowd annotations are not counted as objects, unmatched detections inside a crowd
+        of the same class are ignored.
+
         Parameters
         ----------
         score_threshold
@@ -202,11 +218,21 @@ class Results:
         for detection, target in zip(self._detections, self._targets):
             scores = detection["scores"]
             keep = scores >= score_threshold
-            det_boxes = detection["boxes"][keep]
-            det_labels = detection["labels"][keep]
+
+            # Highest score first, so equal IoU ties (e.g. the same box with several classes) go to the higher score
+            order = torch.argsort(scores[keep], descending=True, stable=True)
+            det_boxes = detection["boxes"][keep][order]
+            det_labels = detection["labels"][keep][order]
 
             tgt_boxes = target["boxes"]
             tgt_labels = target["labels"]
+
+            # Crowds are not matched as regular objects
+            crowd = target.get("iscrowd", torch.zeros_like(tgt_labels)) == 1
+            crowd_boxes = tgt_boxes[crowd]
+            crowd_labels = tgt_labels[crowd]
+            tgt_boxes = tgt_boxes[~crowd]
+            tgt_labels = tgt_labels[~crowd]
 
             det_matched = torch.zeros(det_boxes.size(0), dtype=torch.bool)
             tgt_matched = torch.zeros(tgt_boxes.size(0), dtype=torch.bool)
@@ -214,7 +240,7 @@ class Results:
             if det_boxes.numel() > 0 and tgt_boxes.numel() > 0:
                 iou = pairwise_iou(det_boxes, tgt_boxes)
                 iou_flat = iou.view(-1)
-                sorted_idx = torch.argsort(iou_flat, descending=True)
+                sorted_idx = torch.argsort(iou_flat, descending=True, stable=True)
                 num_tgt = tgt_boxes.size(0)
 
                 for flat_idx in sorted_idx:
@@ -232,6 +258,12 @@ class Results:
                     tgt_label = int(tgt_labels[tgt_idx].item())
                     det_label = int(det_labels[det_idx].item())
                     cnf_matrix[tgt_label, det_label] += 1
+
+            # Unmatched detections inside a crowd of the same class are not mistakes
+            if det_boxes.numel() > 0 and crowd_boxes.numel() > 0:
+                coverage = pairwise_coverage(det_boxes, crowd_boxes)
+                in_crowd = (coverage >= iou_threshold) & (det_labels[:, None] == crowd_labels)
+                det_matched |= in_crowd.any(dim=1)
 
             if tgt_boxes.numel() > 0:
                 for tgt_idx in torch.where(~tgt_matched)[0]:
@@ -272,11 +304,17 @@ class Results:
     def detailed_report(self) -> pl.DataFrame:
         """
         Returns a detailed detection report with per-class metrics
+
+        Crowd annotations are not counted as objects.
         """
 
         object_count: Counter[int] = Counter()
         for t in self._targets:
-            object_count.update(t["labels"].tolist())
+            labels = t["labels"]
+            if "iscrowd" in t:
+                labels = labels[t["iscrowd"] == 0]
+
+            object_count.update(labels.tolist())
 
         row_list = []
         for class_num, mean_ap in zip(self.metrics_dict["classes"], self.metrics_dict["map_per_class"]):

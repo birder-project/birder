@@ -61,6 +61,7 @@ from birder.net.metaformer import MetaFormer
 from birder.net.microvit_v1 import MicroViT_v1
 from birder.net.microvit_v2 import MicroViT_v2
 from birder.net.mnasnet import MNASNet
+from birder.net.mobile_iformer import Mobile_iFormer
 from birder.net.mobilenet_v1 import MobileNet_v1
 from birder.net.mobilenet_v2 import MobileNet_v2
 from birder.net.mobilenet_v3 import MobileNet_v3
@@ -194,6 +195,7 @@ __all__ = [
     "MicroViT_v1",
     "MicroViT_v2",
     "MNASNet",
+    "Mobile_iFormer",
     "MobileNet_v1",
     "MobileNet_v2",
     "MobileNet_v3",

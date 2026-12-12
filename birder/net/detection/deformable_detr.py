@@ -665,7 +665,7 @@ class Deformable_DETR(DetectionBaseNet):
     ) -> dict[str, torch.Tensor]:
         # Compute the average number of target boxes across all nodes, for normalization purposes
         num_boxes = sum(len(t["labels"]) for t in targets)
-        num_boxes = torch.as_tensor([num_boxes], dtype=torch.float, device=cls_logits.device)
+        num_boxes = torch.as_tensor([num_boxes], dtype=torch.float32, device=cls_logits.device)
         if training_utils.is_dist_available_and_initialized() is True:
             torch.distributed.all_reduce(num_boxes)
 
@@ -701,10 +701,11 @@ class Deformable_DETR(DetectionBaseNet):
         self, class_logits: torch.Tensor, box_regression: torch.Tensor, image_sizes: torch.Tensor
     ) -> list[dict[str, torch.Tensor]]:
         prob = class_logits.sigmoid()
-        topk_values, topk_indexes = torch.topk(prob.view(class_logits.shape[0], -1), k=100, dim=1)
+        k = min(100, class_logits.size(1) * class_logits.size(2))
+        topk_values, topk_indexes = torch.topk(prob.view(class_logits.size(0), -1), k=k, dim=1)
         scores = topk_values
-        topk_boxes = topk_indexes // class_logits.shape[2]
-        labels = topk_indexes % class_logits.shape[2]
+        topk_boxes = topk_indexes // class_logits.size(2)
+        labels = topk_indexes % class_logits.size(2)
         labels += 1  # Background offset
 
         # Convert to [x0, y0, x1, y1] format

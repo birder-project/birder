@@ -628,7 +628,7 @@ class D_FINEDecoder(nn.Module):
         output_memory = self.enc_output(memory)
         enc_logits = self.enc_score_head(output_memory)
         if memory_padding_mask is not None:
-            enc_logits = enc_logits.masked_fill(memory_padding_mask.unsqueeze(-1), float("-inf"))
+            enc_logits = enc_logits.masked_fill(memory_padding_mask.unsqueeze(-1), -65504.0)
 
         if self.query_select_method == "one2many":
             topk_indices = torch.topk(enc_logits.flatten(1), self.num_queries, dim=1).indices // self.num_classes
@@ -1138,7 +1138,7 @@ class D_FINE(DetectionBaseNet):
 
         return (matched_loss * num_positive + unmatched_loss * num_negative) / (num_positive + num_negative)
 
-    def _compute_loss_from_outputs(  # pylint: disable=too-many-locals
+    def _compute_loss_from_outputs(
         self,
         targets: list[dict[str, torch.Tensor]],
         out_bboxes: torch.Tensor,
@@ -1158,7 +1158,7 @@ class D_FINE(DetectionBaseNet):
         dn_meta: Optional[dict[str, Any]] = None,
     ) -> dict[str, torch.Tensor]:
         num_boxes = sum(len(target["labels"]) for target in targets)
-        num_boxes_tensor = torch.as_tensor([num_boxes], dtype=torch.float, device=out_logits.device)
+        num_boxes_tensor = torch.as_tensor([num_boxes], dtype=torch.float32, device=out_logits.device)
         if training_utils.is_dist_available_and_initialized() is True:
             torch.distributed.all_reduce(num_boxes_tensor)
 
@@ -1180,7 +1180,7 @@ class D_FINE(DetectionBaseNet):
 
         go_indices = self._get_go_indices(indices, [*auxiliary_indices, pre_indices, encoder_indices])
         num_go_boxes = sum(len(src) for src, _ in go_indices)
-        num_go_boxes_tensor = torch.as_tensor([num_go_boxes], dtype=torch.float, device=out_logits.device)
+        num_go_boxes_tensor = torch.as_tensor([num_go_boxes], dtype=torch.float32, device=out_logits.device)
         if training_utils.is_dist_available_and_initialized() is True:
             torch.distributed.all_reduce(num_go_boxes_tensor)
 
@@ -1349,7 +1349,7 @@ class D_FINE(DetectionBaseNet):
             dn_pre_bboxes = None
             dn_pre_logits = None
 
-        return self._compute_loss_from_outputs(
+        losses = self._compute_loss_from_outputs(
             targets,
             out_bboxes,
             out_logits,
@@ -1367,6 +1367,13 @@ class D_FINE(DetectionBaseNet):
             dn_pre_logits,
             dn_meta,
         )
+
+        if dn_meta is None and self.denoising_class_embed is not None:
+            # No denoising queries (no objects in this batch), keep the embedding in the graph so DDP
+            # (without find_unused_parameters) still receives its gradient on every rank
+            losses["labels"] = losses["labels"] + 0.0 * self.denoising_class_embed.weight.sum()
+
+        return losses
 
     def postprocess_detections(
         self, class_logits: torch.Tensor, box_regression: torch.Tensor, image_sizes: torch.Tensor

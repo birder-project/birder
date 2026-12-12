@@ -20,11 +20,12 @@ from torch import nn
 from torchvision.ops import Conv2dNormActivation
 from torchvision.ops import SqueezeExcitation
 
+from birder.layers import NormBase
 from birder.model_registry import registry
 from birder.net.base import DetectorBackbone
 
 
-class LayerNorm1d(nn.Module):
+class LayerNorm1d(NormBase):
     """
     LayerNorm for channels of 1D tensor (B C L)
     """
@@ -54,7 +55,7 @@ class LayerNorm1d(nn.Module):
         return x_normalized
 
 
-class LayerNorm2d(nn.Module):
+class LayerNorm2d(NormBase):
     """
     LayerNorm for channels of 2D tensor (B C H W)
     """

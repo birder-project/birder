@@ -471,6 +471,62 @@ def interpolate_attention_bias(
     return attention_bias
 
 
+def interpolate_polyphase(
+    pos_embedding: torch.Tensor,
+    size: tuple[int, int],
+    stride: tuple[int, int],
+    mode: str = "bicubic",
+    antialias: bool = True,
+) -> torch.Tensor:
+    """
+    Interpolate an NCHW position embedding grid independently per polyphase sub-grid
+
+    Each (r::sh, c::sw) phase sub-grid is interpolated on its own and interleaved back.
+    This preserves periodic phase patterns induced by strided pooling or windowed attention,
+    which a plain interpolation at a non-integer scale would blur by mixing neighboring phases.
+
+    Adapted from
+    https://github.com/huggingface/pytorch-image-models/blob/main/timm/layers/pos_embed.py
+    """
+
+    sh, sw = stride
+    B, C, old_h, old_w = pos_embedding.size()
+    new_h, new_w = size
+
+    orig_dtype = pos_embedding.dtype
+    pos_embedding = pos_embedding.float()  # Interpolate needs float32
+    if (sh == 1 and sw == 1) or old_h < sh or old_w < sw:
+        pos_embedding = F.interpolate(pos_embedding, size=size, mode=mode, antialias=antialias)
+        return pos_embedding.to(orig_dtype)
+
+    # Vectorized path when both grids are exact multiples of the stride
+    if old_h % sh == 0 and old_w % sw == 0 and new_h % sh == 0 and new_w % sw == 0:
+        pos_embedding = pos_embedding.reshape(B, C, old_h // sh, sh, old_w // sw, sw)
+        pos_embedding = pos_embedding.permute(0, 1, 3, 5, 2, 4).reshape(B, C * sh * sw, old_h // sh, old_w // sw)
+        pos_embedding = F.interpolate(pos_embedding, size=(new_h // sh, new_w // sw), mode=mode, antialias=antialias)
+        pos_embedding = pos_embedding.reshape(B, C, sh, sw, new_h // sh, new_w // sw)
+        pos_embedding = pos_embedding.permute(0, 1, 4, 2, 5, 3).reshape(B, C, new_h, new_w)
+        return pos_embedding.to(orig_dtype)
+
+    # General path, phase sub-grids may differ in size (e.g., 27 -> 35 with stride 2)
+    out = pos_embedding.new_empty((B, C, new_h, new_w))
+    for r in range(sh):
+        nh = (new_h - r + sh - 1) // sh
+        if nh <= 0:
+            continue
+
+        for c in range(sw):
+            nw = (new_w - c + sw - 1) // sw
+            if nw <= 0:
+                continue
+
+            out[:, :, r::sh, c::sw] = F.interpolate(
+                pos_embedding[:, :, r::sh, c::sw], size=(nh, nw), mode=mode, antialias=antialias
+            )
+
+    return out.to(orig_dtype)
+
+
 def reparameterize_available(net: nn.Module) -> bool:
     return hasattr(net, "reparameterize_model")
 

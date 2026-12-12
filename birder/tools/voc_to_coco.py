@@ -37,6 +37,7 @@ def _create_annotation(
     w = xmax - xmin
     h = ymax - ymin
     annotation["bbox"] = [xmin, ymin, w, h]
+    annotation["area"] = w * h
     annotation["category_id"] = label
     annotation["id"] = annotation_id
 
@@ -57,7 +58,7 @@ def voc_to_coco(args: argparse.Namespace) -> None:
 
     image_list = []
     annotation_list = []
-    annotation_id = 0
+    annotation_id = 1  # pycocotools treats annotation id 0 as unmatched
     for idx, xml_path in tqdm(enumerate(fs_ops.file_iter(args.ann_dir, extensions=[".xml"])), leave=False):
         ann_tree = parse(xml_path)
         ann_root = ann_tree.getroot()
