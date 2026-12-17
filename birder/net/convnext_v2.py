@@ -168,7 +168,8 @@ class ConvNeXt_v2(DetectorBackbone, PreTrainEncoder, MaskedTokenRetentionMixin):
 
         if isinstance(self.classifier, nn.Linear):
             self.classifier.weight.data.mul_(0.001)
-            self.classifier.bias.data.mul_(0.001)
+            if self.classifier.bias is not None:
+                self.classifier.bias.data.mul_(0.001)
 
     def _get_input_conv(self) -> nn.Conv2d:
         conv = self.stem[0]

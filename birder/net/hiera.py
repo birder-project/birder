@@ -482,7 +482,8 @@ class Hiera(DetectorBackbone, PreTrainEncoder, MaskedTokenOmissionMixin):
             nn.init.trunc_normal_(self.pos_embed_win, std=0.02)
         if isinstance(self.classifier, nn.Linear):
             self.classifier.weight.data.mul_(0.001)
-            self.classifier.bias.data.mul_(0.001)
+            if self.classifier.bias is not None:
+                self.classifier.bias.data.mul_(0.001)
 
     def set_grad_checkpointing(
         self,

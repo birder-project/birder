@@ -27,6 +27,7 @@ from birder.net.base import MaskedTokenRetentionMixin
 from birder.net.base import PreTrainEncoder
 from birder.net.ssl.base import SSLBaseNet
 from birder.net.ssl.base import combine_moe_training_outputs
+from birder.net.ssl.dino_v2 import resize_sinkhorn_queue_state
 
 
 def _get_nesting_list(embedding_size: int, nesting_levels: int) -> list[int]:
@@ -154,6 +155,7 @@ class SinkhornQueue(nn.Module):
         self.queue = nn.Buffer(torch.empty(queue_size, sum(dims)))
         self._queue_ptr = 0
         self._queue_full = False
+        self.register_load_state_dict_pre_hook(resize_sinkhorn_queue_state)
 
     def get_extra_state(self) -> dict[str, int | bool]:
         return {

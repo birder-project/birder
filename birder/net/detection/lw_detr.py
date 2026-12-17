@@ -35,6 +35,7 @@ from birder.net.base import DetectorBackbone
 from birder.net.detection.base import DetectionBaseNet
 from birder.net.detection.base import aligned_box_iou
 from birder.net.detection.base import aligned_generalized_box_iou
+from birder.net.detection.base import upcast_reduced_precision
 from birder.net.detection.deformable_detr import MultiScaleDeformableAttention
 from birder.net.detection.hungarian_matcher import HungarianMatcher
 from birder.ops.soft_nms import SoftNMS
@@ -508,7 +509,8 @@ class LW_DETRDecoder(nn.Module):
                 content_queries_weight = self.content_queries[: self.num_queries]
                 refpoint_embed_weight = self.reference_point_embed[: self.num_queries]
 
-            reference_point_logits = refpoint_embed_weight.unsqueeze(0).expand(memory.size(0), -1, -1)
+            reference_point_logits = upcast_reduced_precision(refpoint_embed_weight)
+            reference_point_logits = reference_point_logits.unsqueeze(0).expand(memory.size(0), -1, -1)
 
             # One-stage mode follows the additive-logit parameterization: attention
             # consumes normalized references while box deltas are added to the logits.
@@ -969,7 +971,7 @@ class LW_DETR(DetectionBaseNet):
 
         output_memory = output_memory.masked_fill(~output_proposals_valid, 0.0)
 
-        return (output_memory, output_proposals.to(memory.dtype))
+        return (output_memory, output_proposals)
 
     def postprocess_detections(
         self, class_logits: torch.Tensor, box_regression: torch.Tensor, image_sizes: torch.Tensor
@@ -1048,8 +1050,6 @@ class LW_DETR(DetectionBaseNet):
             B = x.size(0)
             num_levels = len(decoder_feats)
             valid_ratios = torch.ones((B, num_levels, 2), device=proj_feats[0].device, dtype=torch.float32)
-
-        valid_ratios = valid_ratios.to(decoder_feats[0].dtype)
 
         # Flatten decoder features once and reuse for both two-stage proposal selection and decoder input
         memory_list = []

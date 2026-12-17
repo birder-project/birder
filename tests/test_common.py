@@ -15,6 +15,8 @@ from unittest.mock import mock_open
 from unittest.mock import patch
 
 import torch
+from torchvision.ops import DropBlock2d
+from torchvision.ops import StochasticDepth
 
 from birder.common import cli
 from birder.common import fs_ops
@@ -1482,6 +1484,34 @@ class TestTrainingUtils(unittest.TestCase):
         model = training_utils.freeze_batchnorm2d(model)
         for m in model.modules():
             self.assertNotIsInstance(m, torch.nn.BatchNorm2d)
+
+    def test_disable_dropout(self) -> None:
+        model = torch.nn.Sequential(
+            torch.nn.Conv2d(3, 8, kernel_size=3, padding=1),
+            torch.nn.BatchNorm2d(8),
+            torch.nn.Sequential(
+                torch.nn.Dropout(p=0.5),
+                torch.nn.Dropout2d(p=0.5),
+                StochasticDepth(0.5, mode="row"),
+                DropBlock2d(p=0.5, block_size=3),
+            ),
+        )
+        state_dict_keys = list(model.state_dict().keys())
+
+        training_utils.disable_dropout(model)
+        model.train()
+
+        for m in model[2]:
+            self.assertEqual(m.p, 0.0)
+
+        # Mode and checkpoint structure must not change
+        self.assertTrue(all(m.training for m in model.modules()))
+        self.assertListEqual(list(model.state_dict().keys()), state_dict_keys)
+
+        # Deterministic output, while the BatchNorm statistics are still updated
+        x = torch.randn(4, 3, 16, 16)
+        torch.testing.assert_close(model(x), model(x), rtol=0, atol=0)
+        self.assertEqual(model[1].num_batches_tracked.item(), 2)
 
     def test_replace_module(self) -> None:
         model = torch.nn.Sequential(

@@ -27,6 +27,7 @@ from birder.net.detection.base import AnchorGenerator
 from birder.net.detection.base import BackboneWithFPN
 from birder.net.detection.base import DetectionBaseNet
 from birder.net.detection.base import clip_boxes_to_image
+from birder.net.detection.base import upcast_reduced_precision
 from birder.ops.soft_nms import SoftNMS
 
 
@@ -90,6 +91,7 @@ class BoxLinearCoder:
         This method assumes that 'rel_codes' and 'boxes' have same size for 0th dimension.
         """
 
+        rel_codes = upcast_reduced_precision(rel_codes)
         boxes = boxes.to(dtype=rel_codes.dtype)
 
         ctr_x = 0.5 * (boxes[..., 0] + boxes[..., 2])
@@ -448,7 +450,8 @@ class FCOS(DetectionBaseNet):
 
                 # Remove low scoring boxes
                 scores_per_level = torch.sqrt(
-                    torch.sigmoid(logits_per_level) * torch.sigmoid(box_ctrness_per_level)
+                    torch.sigmoid(upcast_reduced_precision(logits_per_level))
+                    * torch.sigmoid(upcast_reduced_precision(box_ctrness_per_level))
                 ).flatten()
                 keep_idxs = scores_per_level > self.score_thresh
                 scores_per_level = scores_per_level[keep_idxs]

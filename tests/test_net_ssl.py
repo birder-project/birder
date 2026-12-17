@@ -655,6 +655,56 @@ class TestNetSSL(unittest.TestCase):
         self.assertFalse(torch.isnan(loss.sum() / len(loss)).any())
         self.assertEqual(loss.sum().ndim, 0)
 
+    def test_capi_queue_resize(self) -> None:
+        # Global queue, full and wrapped (queue_ptr = 2)
+        entries = torch.randn(8, 4)
+        queue = capi.SinkhornQueue(6, position_wise=False, dim=4)
+        queue(entries[:4])
+        queue(entries[4:])
+        state_dict = queue.state_dict()
+
+        # Shrink, the most recent entries are kept
+        resized = capi.SinkhornQueue(4, position_wise=False, dim=4)
+        resized.load_state_dict(state_dict)
+        self.assertTrue(torch.equal(resized.get(), entries[4:]))
+        self.assertEqual(resized.queue_ptr.item(), 0)
+        self.assertTrue(resized.queue_full.item())
+
+        # Grow, existing entries are kept in chronological order
+        resized = capi.SinkhornQueue(10, position_wise=False, dim=4)
+        resized.load_state_dict(state_dict)
+        self.assertIsNone(resized.get())
+        self.assertTrue(torch.equal(resized.queue[:6], entries[2:]))
+        self.assertEqual(resized.queue_ptr.item(), 6)
+        self.assertFalse(resized.queue_full.item())
+
+        # Position-wise queue, partially filled (queue_ptr = 3)
+        entries = torch.randn(3, 3, 4)
+        queue = capi.SinkhornQueue(6, position_wise=True, dim=4, seq_len=3)
+        queue(entries)
+        state_dict = queue.state_dict()
+
+        # Shrink along the queue dimension
+        resized = capi.SinkhornQueue(2, position_wise=True, dim=4, seq_len=3)
+        resized.load_state_dict(state_dict)
+        self.assertTrue(torch.equal(resized.get(), entries[:, 1:]))
+        self.assertEqual(resized.queue_ptr.item(), 0)
+        self.assertTrue(resized.queue_full.item())
+
+        # Grow, training continues from the resized state
+        resized = capi.SinkhornQueue(5, position_wise=True, dim=4, seq_len=3)
+        resized.load_state_dict(state_dict)
+        self.assertEqual(resized.queue_ptr.item(), 3)
+        self.assertFalse(resized.queue_full.item())
+
+        new_entries = torch.randn(3, 2, 4)
+        resized(new_entries)
+        self.assertTrue(torch.equal(resized.get(), torch.concat([entries, new_entries], dim=1)))
+
+        # Sequence length mismatch is not resized
+        with self.assertRaises(RuntimeError):
+            capi.SinkhornQueue(4, position_wise=True, dim=4, seq_len=4).load_state_dict(state_dict)
+
     @unittest.skipUnless(env_bool("SLOW_TESTS"), "Avoid slow tests")
     def test_capi_grad_checkpointing(self) -> None:
         batch_size = 1
@@ -1865,6 +1915,66 @@ class TestNetSSL(unittest.TestCase):
             ibot_patch_loss.sinkhorn_knopp_teacher(patch_output, teacher_temp=teacher_temp)
             self.assertTrue(torch.equal(patch_output, patch_output_clone))
 
+    def test_dino_v2_queue_resize(self) -> None:
+        def make_losses(dino_queue_size: int, ibot_queue_size: int) -> torch.nn.ModuleDict:
+            return torch.nn.ModuleDict(
+                {
+                    "dino_loss": dino_v2.DINOLoss(8, student_temp=0.1, center_momentum=0.9, queue_size=dino_queue_size),
+                    "ibot_patch_loss": dino_v2.iBOTPatchLoss(
+                        8, student_temp=0.1, center_momentum=0.9, queue_size=ibot_queue_size
+                    ),
+                }
+            )
+
+        # DINO queue is full and wrapped (queue_ptr = 2), iBOT queue is partially filled (queue_ptr = 3)
+        entries = torch.randn(8, 8)
+        losses = make_losses(6, 6)
+        losses["dino_loss"].sinkhorn_queue(entries[:4])
+        losses["dino_loss"].sinkhorn_queue(entries[4:])
+        losses["ibot_patch_loss"].sinkhorn_queue(entries[:3])
+        state_dict = losses.state_dict()
+
+        # Same size, loaded as is
+        resized = make_losses(6, 6)
+        resized.load_state_dict(state_dict)
+        self.assertTrue(
+            torch.equal(resized["dino_loss"].sinkhorn_queue.queue, losses["dino_loss"].sinkhorn_queue.queue)
+        )
+        self.assertEqual(resized["dino_loss"].sinkhorn_queue.get_extra_state()["queue_ptr"], 2)
+
+        # Shrink, the most recent entries are kept
+        resized = make_losses(4, 2)
+        resized.load_state_dict(state_dict)
+        dino_queue = resized["dino_loss"].sinkhorn_queue
+        ibot_queue = resized["ibot_patch_loss"].sinkhorn_queue
+        self.assertTrue(torch.equal(dino_queue.get(), entries[4:]))
+        self.assertEqual(dino_queue.get_extra_state(), {"version": 1, "queue_ptr": 0, "queue_full": True})
+        self.assertTrue(torch.equal(ibot_queue.get(), entries[1:3]))
+        self.assertEqual(ibot_queue.get_extra_state(), {"version": 1, "queue_ptr": 0, "queue_full": True})
+
+        # Grow, existing entries are kept in chronological order
+        resized = make_losses(10, 5)
+        resized.load_state_dict(state_dict)
+        dino_queue = resized["dino_loss"].sinkhorn_queue
+        ibot_queue = resized["ibot_patch_loss"].sinkhorn_queue
+        self.assertIsNone(dino_queue.get())
+        self.assertTrue(torch.equal(dino_queue.queue[:6], entries[2:]))
+        self.assertEqual(dino_queue.get_extra_state(), {"version": 1, "queue_ptr": 6, "queue_full": False})
+        self.assertIsNone(ibot_queue.get())
+        self.assertTrue(torch.equal(ibot_queue.queue[:3], entries[:3]))
+        self.assertEqual(ibot_queue.get_extra_state(), {"version": 1, "queue_ptr": 3, "queue_full": False})
+
+        # Training continues from the resized state
+        new_entries = torch.randn(4, 8)
+        dino_queue(new_entries)
+        self.assertTrue(torch.equal(dino_queue.get(), torch.concat([entries[2:], new_entries])))
+
+        # Queue dimension mismatch is not resized
+        with self.assertRaises(RuntimeError):
+            dino_v2.DINOLoss(16, student_temp=0.1, center_momentum=0.9, queue_size=4).load_state_dict(
+                losses["dino_loss"].state_dict()
+            )
+
     def test_franca(self) -> None:
         batch_size = 4
         size = (192, 192)
@@ -2520,6 +2630,43 @@ class TestNetSSL(unittest.TestCase):
             ibot_patch_loss.teacher_sinkhorn(patch_output, teacher_temp=teacher_temp)
             self.assertTrue(torch.equal(patch_output[0], patch_output_clone[0]))
             self.assertTrue(torch.equal(patch_output[1], patch_output_clone[1]))
+
+    def test_franca_queue_resize(self) -> None:
+        def make_queue(queue_size: int) -> franca.SinkhornQueue:
+            dino_loss = franca.DINOLossMRL(student_temp=0.1, nesting_levels=2, queue_size=queue_size, out_dim=8)
+            queue = dino_loss.teacher_sinkhorn.sinkhorn_queue
+            assert queue is not None
+            return queue
+
+        # Full and wrapped queue (queue_ptr = 2), nesting levels are packed as 4 + 8 dims
+        entries = (torch.randn(8, 4), torch.randn(8, 8))
+        queue = make_queue(6)
+        queue(tuple(e[:4] for e in entries))
+        queue(tuple(e[4:] for e in entries))
+        state_dict = queue.state_dict()
+
+        # Shrink, each nesting level keeps the most recent entries
+        resized = make_queue(4)
+        resized.load_state_dict(state_dict)
+        queue_outputs = resized.get()
+        assert queue_outputs is not None
+        for level_queue, level_entries in zip(queue_outputs, entries):
+            self.assertTrue(torch.equal(level_queue, level_entries[4:]))
+
+        self.assertEqual(resized.get_extra_state(), {"version": 1, "queue_ptr": 0, "queue_full": True})
+
+        # Grow, the queue fills up with new entries after the existing ones
+        resized = make_queue(9)
+        resized.load_state_dict(state_dict)
+        self.assertIsNone(resized.get())
+        self.assertEqual(resized.get_extra_state(), {"version": 1, "queue_ptr": 6, "queue_full": False})
+
+        new_entries = (torch.randn(3, 4), torch.randn(3, 8))
+        resized(new_entries)
+        queue_outputs = resized.get()
+        assert queue_outputs is not None
+        for level_queue, level_entries, level_new_entries in zip(queue_outputs, entries, new_entries):
+            self.assertTrue(torch.equal(level_queue, torch.concat([level_entries[2:], level_new_entries])))
 
     def test_i_jepa(self) -> None:
         batch_size = 4

@@ -19,7 +19,6 @@ import torch.amp
 import torch.nn.functional as F
 import torchinfo
 from torch.utils.data import DataLoader
-from torch.utils.data.dataloader import default_collate
 from torch.utils.tensorboard import SummaryWriter
 from torchvision.datasets import FakeData
 from tqdm import tqdm
@@ -32,6 +31,7 @@ from birder.common.lib import class_list_from_class_to_idx
 from birder.common.lib import format_duration
 from birder.common.lib import get_network_name
 from birder.conf import settings
+from birder.data.collators.classification import MixupCutmixCollator
 from birder.data.collators.naflex import NaFlexBatchProcessor
 from birder.data.collators.naflex import NaFlexMixupTrainingCollator
 from birder.data.collators.naflex import NaFlexTrainingCollator
@@ -267,12 +267,8 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
 
     elif args.mixup_alpha is not None or args.cutmix is True:
         logger.debug("Mixup / cutmix collate activated")
-        t = get_mixup_cutmix(args.mixup_alpha, num_outputs, args.cutmix, prob=args.mixup_cutmix_prob)
-
-        def mixup_cutmix_collate_fn(batch: Any) -> Any:
-            return t(*default_collate(batch))
-
-        collate_fn = mixup_cutmix_collate_fn
+        mixup_cutmix = get_mixup_cutmix(args.mixup_alpha, num_outputs, args.cutmix, prob=args.mixup_cutmix_prob)
+        collate_fn = MixupCutmixCollator(mixup_cutmix)
         validation_collate_fn = None
 
     else:

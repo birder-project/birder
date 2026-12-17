@@ -2,6 +2,7 @@ import copy
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 from typing import Literal
 from typing import Optional
 
@@ -787,6 +788,33 @@ class MoE_FFN(BaseSparseMoE_FFN):
                     for _ in range(num_routed_experts)
                 ]
             )
+
+        if routing_type == "token_choice":
+            self.register_load_state_dict_pre_hook(self._load_routed_experts)
+
+    @staticmethod
+    def _load_routed_experts(module: "MoE_FFN", state_dict: dict[str, torch.Tensor], prefix: str, *_args: Any) -> None:
+        prefix += "routed_experts."
+        grouped = isinstance(module.routed_experts, GroupedSwiGLU_FFN)
+
+        for projection in ("fc1_g", "fc1_x", "fc2"):
+            for param in ("weight", "bias"):
+                name = f"{projection}.{param}"
+                key = prefix + name
+                keys = [f"{prefix}{i}.{name}" for i in range(module.num_routed_experts)]
+                if grouped is True:
+                    if key in state_dict:
+                        continue
+
+                    supplied = {k for k in state_dict if k.startswith(prefix) and k.endswith(f".{name}")}
+                    if supplied == set(keys):
+                        state_dict[key] = torch.stack([state_dict.pop(k) for k in keys])
+
+                elif key in state_dict and not any(k in state_dict for k in keys):
+                    if state_dict[key].size(0) == module.num_routed_experts:
+                        # Keep each expert's storage independent when loading with assign=True.
+                        tensors = [t.clone() for t in state_dict.pop(key).unbind()]
+                        state_dict.update(zip(keys, tensors, strict=True))
 
     def get_active_params(self, *, special_token_fraction: float = 0.0) -> float:
         """

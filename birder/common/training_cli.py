@@ -277,7 +277,7 @@ def add_ema_args(
         "--model-ema-warmup",
         type=int,
         metavar="N",
-        help="number of epochs/steps before EMA is applied (defaults to warmup epochs/steps, pass 0 to disable warmup)",
+        help="number of epochs before EMA is applied (defaults to the learning rate warmup, pass 0 to disable warmup)",
     )
     group.add_argument(
         "--no-model-ema-stochastic-rounding",
@@ -595,7 +595,7 @@ def add_dataloader_args(
             dest="drop_last",
             default=True,
             action="store_false",
-            help="drop the last incomplete batch",
+            help="keep the last incomplete batch instead of dropping it",
         )
     else:
         group.add_argument("--drop-last", default=False, action="store_true", help="drop the last incomplete batch")

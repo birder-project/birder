@@ -30,7 +30,6 @@ import torch.amp
 import torch.nn.functional as F
 import torchinfo
 from torch.utils.data import DataLoader
-from torch.utils.data.dataloader import default_collate
 from torch.utils.tensorboard import SummaryWriter
 from torchvision.datasets import FakeData
 from torchvision.datasets import ImageFolder
@@ -44,6 +43,7 @@ from birder.common import training_utils
 from birder.common.lib import format_duration
 from birder.common.lib import get_network_name
 from birder.conf import settings
+from birder.data.collators.classification import MixupCutmixCollator
 from birder.data.collators.naflex import NaFlexBatchProcessor
 from birder.data.collators.naflex import NaFlexMixupTrainingCollator
 from birder.data.collators.naflex import NaFlexTrainingCollator
@@ -131,8 +131,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     if args.type != "soft":
         args.temperature = 1.0
 
-    # Using the teacher rgb values for the student
-    teacher, (class_to_idx, signature, rgb_stats, *_) = fs_ops.load_model(
+    teacher, (class_to_idx, signature, teacher_rgb_stats, *_) = fs_ops.load_model(
         device,
         args.teacher,
         config=args.teacher_model_config,
@@ -157,9 +156,9 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     #
     # Data
     #
-    training_rgb_stats = get_rgb_stats(args.rgb_mode, args.rgb_mean, args.rgb_std)
-    if training_rgb_stats != rgb_stats:
-        logger.warning(f"Training RGB stats {training_rgb_stats}, but teacher was saved with {rgb_stats}")
+    rgb_stats = get_rgb_stats(args.rgb_mode, args.rgb_mean, args.rgb_std)
+    if rgb_stats != teacher_rgb_stats:
+        logger.warning(f"Training RGB stats {rgb_stats}, but teacher was saved with {teacher_rgb_stats}")
 
     collate_fn: Optional[Callable[[Any], Any]] = None
     validation_collate_fn: Optional[Callable[[Any], Any]] = None
@@ -224,12 +223,8 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
 
     elif args.mixup_alpha is not None or args.cutmix is True:
         logger.debug("Mixup / cutmix collate activated")
-        t = get_mixup_cutmix(args.mixup_alpha, num_outputs, args.cutmix, prob=args.mixup_cutmix_prob)
-
-        def mixup_cutmix_collate_fn(batch: Any) -> Any:
-            return t(*default_collate(batch))
-
-        collate_fn = mixup_cutmix_collate_fn
+        mixup_cutmix = get_mixup_cutmix(args.mixup_alpha, num_outputs, args.cutmix, prob=args.mixup_cutmix_prob)
+        collate_fn = MixupCutmixCollator(mixup_cutmix)
 
     if args.use_fake_data is True:
         logger.warning("Using fake data")
@@ -506,10 +501,16 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             embedding_projection = torch.nn.Linear(student.embedding_size, teacher.embedding_size)
 
         embedding_projection.to(device, dtype=model_dtype)
+        projection_state = None
         if training_states.extra_states is not None:
             projection_state = training_states.extra_states.get("embedding_projection")
-            if projection_state is not None:
-                embedding_projection.load_state_dict(projection_state)
+
+        if projection_state is not None:
+            embedding_projection.load_state_dict(projection_state)
+        elif args.resume_epoch is not None and student.embedding_size != teacher.embedding_size:
+            logger.warning(
+                "No embedding projection found in the checkpoint states, starting from a new random projection"
+            )
 
     #
     # Loss criteria, optimizer, learning rate scheduler and training parameter groups
@@ -557,7 +558,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         distillation_criterion = torch.nn.CrossEntropyLoss()
         student.set_distillation_output()
     elif distillation_type == "embedding":
-        distillation_criterion = torch.nn.MSELoss()
+        distillation_criterion = torch.nn.MSELoss(reduction="sum")
     else:
         raise ValueError(f"Unknown KD type: {args.type}")
 
@@ -892,6 +893,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
                         student_embedding = embedding_projection(student_embedding)  # type: ignore[misc]
                         student_embedding = F.normalize(student_embedding, dim=-1)
                         dist_loss = distillation_criterion(student_embedding, teacher_embedding)
+                        dist_loss = dist_loss / student_embedding.size(0)
 
                     else:
                         with torch.no_grad():

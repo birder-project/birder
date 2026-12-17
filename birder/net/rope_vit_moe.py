@@ -1449,6 +1449,49 @@ registry.register_model_config(
         "moe_last_n_layers": 10,
     },
 )
+registry.register_model_config(
+    "rope_cs_vit_moe_reg1_b16_d16_16e1s_2k_last10_nape_ls_ap",
+    RoPE_ViT_MoE,
+    config={
+        "patch_size": 16,
+        **BASE,
+        "num_layers": 16,
+        "abs_pos_embed": False,
+        "num_reg_tokens": 1,
+        "class_token": False,
+        "attn_pool_head": True,
+        "layer_scale_init_value": 1e-5,
+        "rope_style": "centered_separate",
+        "moe_ffn_type": "MoE_FFN",
+        "moe_expert_width": 1024,
+        "moe_num_routed_experts": 16,
+        "moe_num_shared_experts": 1,
+        "moe_top_k": 2,
+        "moe_last_n_layers": 10,
+    },
+)
+registry.register_model_config(
+    "rope_cs_vit_moe_reg4_b16_d16_16e1s_2k_last10_nape_swiglu_ls_ap",
+    RoPE_ViT_MoE,
+    config={
+        "patch_size": 16,
+        **BASE,
+        "num_layers": 16,
+        "abs_pos_embed": False,
+        "num_reg_tokens": 4,
+        "class_token": False,
+        "attn_pool_head": True,
+        "layer_scale_init_value": 1e-5,
+        "mlp_layer_type": "SwiGLU_FFN",
+        "rope_style": "centered_separate",
+        "moe_ffn_type": "MoE_FFN",
+        "moe_expert_width": 1024,
+        "moe_num_routed_experts": 16,
+        "moe_num_shared_experts": 1,
+        "moe_top_k": 2,
+        "moe_last_n_layers": 10,
+    },
+)
 
 # V-MoE
 ###########################

@@ -32,6 +32,7 @@ from birder.model_registry import registry
 from birder.net.base import DetectorBackbone
 from birder.net.detection.base import DetectionBaseNet
 from birder.net.detection.base import aligned_generalized_box_iou
+from birder.net.detection.base import upcast_reduced_precision
 from birder.net.detection.deformable_detr import inverse_sigmoid
 from birder.net.detection.detr import PositionEmbeddingSine
 from birder.net.detection.hungarian_matcher import HungarianMatcher
@@ -217,7 +218,7 @@ class GlobalCrossAttention(nn.Module):
         q = q * self.scale
 
         attn = q @ k.transpose(-2, -1)
-        rpe = self._compute_box_rpe(reference_points, H, W, query.device)
+        rpe = self._compute_box_rpe(reference_points, H, W, query.device, q.dtype)
         attn = attn + rpe
 
         if key_padding_mask is not None:
@@ -235,7 +236,9 @@ class GlobalCrossAttention(nn.Module):
 
         return out
 
-    def _compute_box_rpe(self, reference_points: torch.Tensor, H: int, W: int, device: torch.device) -> torch.Tensor:
+    def _compute_box_rpe(
+        self, reference_points: torch.Tensor, H: int, W: int, device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
         B, n_q, _ = reference_points.size()
         stride = self.feature_stride
 
@@ -268,8 +271,8 @@ class GlobalCrossAttention(nn.Module):
             delta_y1 = torch.sign(delta_y1) * torch.log2(torch.abs(delta_y1) + 1.0) / 3.0
             delta_y2 = torch.sign(delta_y2) * torch.log2(torch.abs(delta_y2) + 1.0) / 3.0
 
-        delta_x = torch.stack([delta_x1, delta_x2], dim=-1).to(reference_points.dtype)
-        delta_y = torch.stack([delta_y1, delta_y2], dim=-1).to(reference_points.dtype)
+        delta_x = torch.stack([delta_x1, delta_x2], dim=-1).to(dtype)
+        delta_y = torch.stack([delta_y1, delta_y2], dim=-1).to(dtype)
 
         rpe_x = self.cpb_mlp_x(delta_x)
         rpe_y = self.cpb_mlp_y(delta_y)
@@ -856,7 +859,7 @@ class Plain_DETR(DetectionBaseNet):
             self_attn_mask[self.num_queries_one2one :, : self.num_queries_one2one] = True
             self_attn_mask[: self.num_queries_one2one, self.num_queries_one2one :] = True
 
-        reference_points = self.reference_point_head(query_pos).sigmoid()
+        reference_points = upcast_reduced_precision(self.reference_point_head(query_pos)).sigmoid()
 
         hs, inter_references = self.decoder(
             tgt=query_embed,

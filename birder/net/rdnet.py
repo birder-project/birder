@@ -244,7 +244,8 @@ class RDNet(DetectorBackbone, PreTrainEncoder, MaskedTokenRetentionMixin):
                 nn.init.kaiming_normal_(m.weight)
 
             elif isinstance(m, nn.Linear):
-                nn.init.zeros_(m.bias)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
 
     def set_grad_checkpointing(
         self,

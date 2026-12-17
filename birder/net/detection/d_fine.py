@@ -620,7 +620,8 @@ class D_FINEDecoder(nn.Module):
         valid_ratios: Optional[torch.Tensor],
         memory_padding_mask: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        anchors, valid_mask = self._generate_anchors(spatial_shapes, valid_ratios, 0.05, memory.device, memory.dtype)
+        dtype = torch.promote_types(memory.dtype, torch.float32)
+        anchors, valid_mask = self._generate_anchors(spatial_shapes, valid_ratios, 0.05, memory.device, dtype)
         if memory_padding_mask is not None:
             valid_mask = valid_mask & ~memory_padding_mask.unsqueeze(-1)
 
@@ -685,7 +686,7 @@ class D_FINEDecoder(nn.Module):
         valid_ratios: Optional[torch.Tensor] = None
         if masks is not None:
             valid_ratios = torch.stack([self._get_valid_ratio(mask) for mask in masks], dim=1)
-            valid_ratios = valid_ratios.to(dtype=memory.dtype, device=memory.device)
+            valid_ratios = valid_ratios.to(device=memory.device)
 
         target, reference_points_unact, enc_bboxes, enc_logits = self._get_decoder_input(
             memory, spatial_shapes, valid_ratios, memory_padding_mask
@@ -721,7 +722,7 @@ class D_FINEDecoder(nn.Module):
             zip(self.layers, self.bbox_embed, self.class_embed, self.lqe)
         ):
             if return_intermediates is True or layer_idx <= self.eval_idx:
-                query_pos = self.query_pos_head(reference_points_detached).clamp(min=-10, max=10)
+                query_pos = self.query_pos_head(reference_points_detached.to(output.dtype)).clamp(min=-10, max=10)
                 layer_memory = memory
                 if layer.d_model != output.size(-1):
                     output = self._resize_embedding(output, layer.d_model)

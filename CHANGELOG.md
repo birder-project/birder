@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.9.1 - 2026-12-17
+
+### Added
+
+- **MoE Weight Loading**: Token-choice MoE layers now automatically convert grouped and individual expert weights to match the configured layout when loading a checkpoint. Optimizer state conversion is not supported.
+- **Sinkhorn Queue Resizing on Resume**: CAPI, CAPI-DINO, DINOv2, DINOv2 distillation and Franca can now resume with different Sinkhorn queue sizes.
+
+### Changed
+
+- **Compatibility**: Tested with PyTorch 2.15.
+- **Sinkhorn Queues**: In DINOv2, DINOv2 distillation and Franca, `--sinkhorn-queue-size` now sets only the DINO queue, the iBOT queue is set separately with `--ibot-sinkhorn-queue-size` (in masked patches). Pass both to keep the previous behavior.
+
+### Fixed
+
+- **SSL Teacher Dropout**: Dropout, stochastic depth and DropBlock are now disabled in the teacher (momentum encoder) of BYOL, DINO v1, iBOT, I-JEPA and MMCR.
+- **DINOv2 Distillation Sinkhorn Queues**: Queues are now stored in the AMP dtype under mixed precision, matching DINOv2 and Franca.
+- **WebDataset Shard Shuffling**: Each training worker now shuffles its entire shard list before reading the first shard. The previous buffered shuffle favored early shards on frequent resumes.
+- **WebDataset Cache Collisions**: Shards cached with `--wds-cache-dir` are now named by their full URL.
+- **Seeded Resume**: Resuming with `--seed` no longer replays the random stream of the original run. WebDataset training previously restarted with the same shards and samples on every resume.
+- **FSDP Resume with Stateless Optimizers**: `--load-states` now works with FSDP when the optimizer has no per-parameter state, such as `--opt sgd --momentum 0`.
+- **DataLoader Workers with Spawn and Forkserver**: WebDataset loading and Mixup / CutMix now work with the `spawn` and `forkserver` multiprocessing start methods (the default on macOS and Windows, and on Linux from Python 3.14).
+- **Embedding Distillation Loss**: `--type embedding` in `train_kd` now sums the loss over the embedding dimension instead of averaging it.
+- **Detection Box Precision**: Anchors, grids, box decoding and the YOLO v4 box loss now run in float32 under mixed precision. Previously, `bfloat16` rounded box coordinates by up to several pixels in most detection models, mostly hurting small objects.
+- **Detection Half Precision**: Detection models now work with `--model-dtype float16` and `bfloat16` on both CPU and CUDA.
+
 ## 0.9.0 - 2026-12-12
 
 ### Added

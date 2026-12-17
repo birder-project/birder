@@ -359,7 +359,7 @@ class SimpleFeaturePyramidNetwork(nn.Module):
 ###############################################################################
 
 
-def _upcast_box_tensor(tensor: torch.Tensor) -> torch.Tensor:
+def upcast_reduced_precision(tensor: torch.Tensor) -> torch.Tensor:
     # Match torchvision's _upcast
     if tensor.is_floating_point() is True:
         return tensor if tensor.dtype in (torch.float32, torch.float64) else tensor.float()
@@ -372,7 +372,7 @@ def _aligned_box_inter_union(boxes1: torch.Tensor, boxes2: torch.Tensor) -> tupl
     area2 = box_ops.box_area(boxes2)
     left_top = torch.max(boxes1[..., :2], boxes2[..., :2])
     right_bottom = torch.min(boxes1[..., 2:], boxes2[..., 2:])
-    width_height = _upcast_box_tensor(right_bottom - left_top).clamp(min=0)
+    width_height = upcast_reduced_precision(right_bottom - left_top).clamp(min=0)
     intersection = width_height[..., 0] * width_height[..., 1]
     union = area1 + area2 - intersection
 
@@ -393,7 +393,7 @@ def aligned_generalized_box_iou(boxes1: torch.Tensor, boxes2: torch.Tensor) -> t
     iou = intersection / union
     left_top = torch.min(boxes1[..., :2], boxes2[..., :2])
     right_bottom = torch.max(boxes1[..., 2:], boxes2[..., 2:])
-    width_height = _upcast_box_tensor(right_bottom - left_top).clamp(min=0)
+    width_height = upcast_reduced_precision(right_bottom - left_top).clamp(min=0)
     enclosing_area = width_height[..., 0] * width_height[..., 1]
 
     return iou - (enclosing_area - union) / enclosing_area
@@ -507,6 +507,8 @@ class BoxCoder:
         From a set of original boxes and encoded relative box offsets, get the decoded boxes
         """
 
+        # Decode in float32
+        rel_codes = upcast_reduced_precision(rel_codes)
         boxes = boxes.to(rel_codes.dtype)
 
         widths = boxes[:, 2] - boxes[:, 0]
@@ -612,7 +614,7 @@ class AnchorGenerator(nn.Module):
     def forward(self, image_list: ImageList, feature_maps: list[torch.Tensor]) -> list[torch.Tensor]:
         grid_sizes = [feature_map.shape[-2:] for feature_map in feature_maps]
         image_size = image_list.tensors.shape[-2:]
-        dtype = feature_maps[0].dtype
+        dtype = torch.promote_types(feature_maps[0].dtype, torch.float32)
         device = feature_maps[0].device
         strides = [
             [

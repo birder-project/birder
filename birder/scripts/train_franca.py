@@ -343,7 +343,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     ibot_patch_loss = iBOTPatchLossMRL(
         student_temp=0.1,
         nesting_levels=args.nesting_levels,
-        queue_size=args.sinkhorn_queue_size,
+        queue_size=args.ibot_sinkhorn_queue_size,
         out_dim=args.ibot_out_dim,
     )
 
@@ -672,11 +672,14 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     # Gradient scaler and AMP related tasks
     scaler, amp_dtype = training_utils.get_amp_scaler(device, args.amp, args.amp_dtype)
 
-    if amp_dtype is not None and args.sinkhorn_queue_size is not None:
-        assert dino_loss.teacher_sinkhorn.sinkhorn_queue is not None
-        assert ibot_patch_loss.teacher_sinkhorn.sinkhorn_queue is not None
-        dino_loss.teacher_sinkhorn.sinkhorn_queue.to(amp_dtype)
-        ibot_patch_loss.teacher_sinkhorn.sinkhorn_queue.to(amp_dtype)
+    if amp_dtype is not None and (args.sinkhorn_queue_size is not None or args.ibot_sinkhorn_queue_size is not None):
+        if args.sinkhorn_queue_size is not None:
+            assert dino_loss.teacher_sinkhorn.sinkhorn_queue is not None
+            dino_loss.teacher_sinkhorn.sinkhorn_queue.to(amp_dtype)
+        if args.ibot_sinkhorn_queue_size is not None:
+            assert ibot_patch_loss.teacher_sinkhorn.sinkhorn_queue is not None
+            ibot_patch_loss.teacher_sinkhorn.sinkhorn_queue.to(amp_dtype)
+
         logger.debug(f"Using {amp_dtype} storage for Sinkhorn queues")
 
     # Load states
@@ -839,7 +842,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
         if running_moe_aux_loss is not None:
             running_moe_aux_loss.clear()
 
-        if args.sinkhorn_queue_size is not None:
+        if args.sinkhorn_queue_size is not None or args.ibot_sinkhorn_queue_size is not None:
             queue_active = epoch > args.sinkhorn_queue_warmup_epochs
             dino_loss.teacher_sinkhorn.set_queue_active(queue_active)
             ibot_patch_loss.teacher_sinkhorn.set_queue_active(queue_active)
@@ -1338,7 +1341,14 @@ def get_args_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--warmup-teacher-temp-epochs", type=int, default=30, help="number of warmup epochs for the teacher temperature"
     )
-    parser.add_argument("--sinkhorn-queue-size", type=int, help="per-process queue size (in samples) for Sinkhorn")
+    parser.add_argument(
+        "--sinkhorn-queue-size", type=int, help="per-process queue size (in samples) for the DINO Sinkhorn target"
+    )
+    parser.add_argument(
+        "--ibot-sinkhorn-queue-size",
+        type=int,
+        help="per-process queue size (in masked patches) for the iBOT Sinkhorn target",
+    )
     parser.add_argument(
         "--sinkhorn-queue-warmup-epochs",
         type=int,
@@ -1404,7 +1414,7 @@ def validate_args(args: argparse.Namespace) -> None:
         if args.batch_size % 8 != 0:
             raise cli.ValidationError("--moe-training requires local --batch-size to be divisible by 8")
         if args.drop_last is False:
-            raise cli.ValidationError("--moe-training requires --drop-last")
+            raise cli.ValidationError("--moe-training cannot be used with --no-drop-last")
 
 
 def args_from_dict(**kwargs: Any) -> argparse.Namespace:

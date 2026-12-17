@@ -264,6 +264,13 @@ class MultiScaleDeformableAttention(nn.Module):
         im2col_step: int,
         src_shapes: list[list[int]],
     ) -> torch.Tensor:
+        output_dtype = value.dtype
+        kernel_dtype = torch.promote_types(value.dtype, sampling_locations.dtype)
+        kernel_dtype = torch.promote_types(kernel_dtype, attention_weights.dtype)
+        value = value.to(dtype=kernel_dtype)
+        sampling_locations = sampling_locations.to(dtype=kernel_dtype)
+        attention_weights = attention_weights.to(dtype=kernel_dtype)
+
         # Pure PyTorch path
         if self.is_available is False or value.is_cuda is False:
             return multi_scale_deformable_attention(
@@ -274,21 +281,11 @@ class MultiScaleDeformableAttention(nn.Module):
                 attention_weights,
                 im2col_step,
                 src_shapes,
-            )
-
-        # Match grid_sample's autocast policy
-        # The CUDA kernel requires its floating-point inputs to have the same dtype
-        # if torch.is_autocast_enabled(value.device.type) is True:
-        if torch.is_autocast_enabled() is True:  # TorchScript compatibility
-            kernel_dtype = torch.promote_types(value.dtype, sampling_locations.dtype)
-            kernel_dtype = torch.promote_types(kernel_dtype, attention_weights.dtype)
-            value = value.to(dtype=kernel_dtype)
-            sampling_locations = sampling_locations.to(dtype=kernel_dtype)
-            attention_weights = attention_weights.to(dtype=kernel_dtype)
+            ).to(dtype=output_dtype)
 
         return ms_deform_attn_op(
             value, value_spatial_shapes, value_level_start_index, sampling_locations, attention_weights, im2col_step
-        )
+        ).to(dtype=output_dtype)
 
     def forward_packed(
         self,
@@ -302,6 +299,14 @@ class MultiScaleDeformableAttention(nn.Module):
         src_shapes: list[list[int]],
         num_points_per_level_list: list[int],
     ) -> torch.Tensor:
+        output_dtype = value.dtype
+        kernel_dtype = torch.promote_types(value.dtype, sampling_locations.dtype)
+        kernel_dtype = torch.promote_types(kernel_dtype, attention_weights.dtype)
+        value = value.to(dtype=kernel_dtype)
+        sampling_locations = sampling_locations.to(dtype=kernel_dtype)
+        attention_weights = attention_weights.to(dtype=kernel_dtype)
+
+        # Pure PyTorch path
         if self.is_available is False or value.is_cuda is False:
             return multi_scale_deformable_attention_packed(
                 value,
@@ -312,17 +317,7 @@ class MultiScaleDeformableAttention(nn.Module):
                 num_points_per_level_list,
                 im2col_step,
                 src_shapes,
-            )
-
-        # Match grid_sample's autocast policy
-        # The CUDA kernel requires its floating-point inputs to have the same dtype
-        # if torch.is_autocast_enabled(value.device.type) is True:
-        if torch.is_autocast_enabled() is True:  # TorchScript compatibility
-            kernel_dtype = torch.promote_types(value.dtype, sampling_locations.dtype)
-            kernel_dtype = torch.promote_types(kernel_dtype, attention_weights.dtype)
-            value = value.to(dtype=kernel_dtype)
-            sampling_locations = sampling_locations.to(dtype=kernel_dtype)
-            attention_weights = attention_weights.to(dtype=kernel_dtype)
+            ).to(dtype=output_dtype)
 
         return ms_deform_attn_packed_op(
             value,
@@ -332,7 +327,7 @@ class MultiScaleDeformableAttention(nn.Module):
             attention_weights,
             num_points_per_level,
             im2col_step,
-        )
+        ).to(dtype=output_dtype)
 
 
 def multi_scale_deformable_attention(

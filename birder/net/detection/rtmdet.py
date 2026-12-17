@@ -28,6 +28,7 @@ from birder.net.cspnext import CSPNeXtLayer
 from birder.net.detection.base import DetectionBaseNet
 from birder.net.detection.base import aligned_generalized_box_iou
 from birder.net.detection.base import clip_boxes_to_image
+from birder.net.detection.base import upcast_reduced_precision
 
 
 def _pairwise_box_iou(boxes1: torch.Tensor, boxes2: torch.Tensor) -> torch.Tensor:
@@ -507,7 +508,7 @@ class RTMDet(DetectionBaseNet):
                 logits_per_image = logits[image_idx].permute(1, 2, 0).reshape(-1, self.num_classes)
                 regression_per_image = regression[image_idx].permute(1, 2, 0).reshape(-1, 4)
 
-                scores_per_level = logits_per_image.sigmoid().flatten()
+                scores_per_level = upcast_reduced_precision(logits_per_image).sigmoid().flatten()
                 keep_indices = torch.where(scores_per_level > self.score_thresh)[0]
                 scores_per_level = scores_per_level[keep_indices]
                 num_topk = min(self.topk_candidates, keep_indices.size(0))

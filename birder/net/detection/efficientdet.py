@@ -33,6 +33,7 @@ from birder.net.detection.base import DetectionBaseNet
 from birder.net.detection.base import ImageList
 from birder.net.detection.base import Matcher
 from birder.net.detection.base import clip_boxes_to_image
+from birder.net.detection.base import upcast_reduced_precision
 from birder.ops.soft_nms import SoftNMS
 
 
@@ -92,7 +93,7 @@ class EfficientDetAnchorGenerator(nn.Module):
         )
 
         image_height, image_width = image_list.tensors.shape[-2:]
-        dtype = image_list.tensors.dtype
+        dtype = torch.promote_types(image_list.tensors.dtype, torch.float32)
         device = feature_maps[0].device
         octave_scales = 2 ** (torch.arange(self.num_scales, dtype=dtype, device=device) / float(self.num_scales))
         aspect_ratios = torch.as_tensor(self.aspect_ratios, dtype=dtype, device=device)
@@ -768,7 +769,7 @@ class EfficientDet(DetectionBaseNet):
 
             # Remove low scoring boxes
             num_classes = logits_per_image.shape[-1]
-            image_scores = torch.sigmoid(logits_per_image).flatten()
+            image_scores = torch.sigmoid(upcast_reduced_precision(logits_per_image)).flatten()
             keep_idxs = image_scores > self.score_thresh
             image_scores = image_scores[keep_idxs]
             topk_idxs = torch.where(keep_idxs)[0]

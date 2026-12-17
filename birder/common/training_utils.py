@@ -30,7 +30,9 @@ import torch.distributed as dist
 import torch.utils.data.distributed
 from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
 from torch.distributed.tensor import DTensor
+from torchvision.ops import DropBlock2d
 from torchvision.ops import FrozenBatchNorm2d
+from torchvision.ops import StochasticDepth
 
 from birder.common import fs_ops
 from birder.common import fsdp_utils
@@ -1059,6 +1061,9 @@ def get_scheduler(
     )
     logger.debug(f"Main scheduler has {main_steps} steps")
 
+    # A single remaining main step gives main_steps == 0, but a decay schedule cannot span zero steps
+    decay_steps = 1 if main_steps == 0 else main_steps
+
     if args.lr_scheduler == "constant":
         main_scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0, total_iters=1)
     elif args.lr_scheduler == "step":
@@ -1089,10 +1094,10 @@ def get_scheduler(
         )
     elif args.lr_scheduler == "cosine":
         cosine_fraction = args.lr_cosine_fraction
-        cosine_t_max = round(main_steps / cosine_fraction)
+        cosine_t_max = round(decay_steps / cosine_fraction)
         if cosine_fraction != 1.0:
             logger.debug(
-                f"Adjusted cosine T_max from {main_steps} to {cosine_t_max} using cosine_fraction={cosine_fraction}"
+                f"Adjusted cosine T_max from {decay_steps} to {cosine_t_max} using cosine_fraction={cosine_fraction}"
             )
 
         has_layer_decay = (
@@ -1110,7 +1115,7 @@ def get_scheduler(
             optimizer, T_max=cosine_t_max, eta_min=args.lr_cosine_min
         )
     elif args.lr_scheduler == "polynomial":
-        main_scheduler = torch.optim.lr_scheduler.PolynomialLR(optimizer, total_iters=main_steps, power=args.lr_power)
+        main_scheduler = torch.optim.lr_scheduler.PolynomialLR(optimizer, total_iters=decay_steps, power=args.lr_power)
     elif args.lr_scheduler == "reciprocal-sqrt":
         main_scheduler = ReciprocalSquareRootLR(optimizer)
     else:
@@ -1319,6 +1324,9 @@ class SmoothedValue:
         self.count = 0
 
     def update(self, value: torch.Tensor | float, n: int = 1) -> None:
+        if isinstance(value, torch.Tensor):
+            value = value.reshape(())  # Single-element tensors may come shaped [1]
+
         self.deque.append(value)
         self.count += n
         if isinstance(value, torch.Tensor):
@@ -1326,15 +1334,25 @@ class SmoothedValue:
 
         self.total += value * n
 
+    def _deque_to_tensor(
+        self, dtype: Optional[torch.dtype] = None, device: Optional[torch.device] = None
+    ) -> torch.Tensor:
+        values = list(self.deque)
+        tensors = [v for v in values if isinstance(v, torch.Tensor)]
+        if len(tensors) > 0 and len(tensors) == len(values) and len({t.device for t in tensors}) == 1:
+            # Stack on the values device, torch.tensor() would read back each tensor with a device sync
+            return torch.stack(tensors).to(device=device, dtype=dtype)
+
+        return torch.tensor(values, dtype=dtype, device=device)
+
     def synchronize_between_processes(self, device: torch.device, op: dist.ReduceOp = dist.ReduceOp.AVG) -> None:
         if is_dist_available_and_initialized() is False:
             return
 
         count = to_tensor(self.count).to(device=device, dtype=torch.float64).reshape(1)
         total = to_tensor(self.total).to(device=device, dtype=torch.float64).reshape(1)
-        tensor_deque = torch.tensor(list(self.deque), dtype=torch.float64, device=device)
+        tensor_deque = self._deque_to_tensor(dtype=torch.float64, device=device)
         t = torch.concat([count, total, tensor_deque], dim=0)
-        dist.barrier()
         dist.all_reduce(t, op=op)
         self.count = t[0].cpu().item()  # The average can be fractional when ranks have different counts
         self.total = t[1]
@@ -1342,12 +1360,12 @@ class SmoothedValue:
 
     @property
     def median(self) -> float:
-        d = torch.tensor(list(self.deque))
+        d = self._deque_to_tensor()
         return d.median().cpu().item()  # type: ignore[no-any-return]
 
     @property
     def avg(self) -> float:
-        d = torch.tensor(list(self.deque), dtype=torch.float32)
+        d = self._deque_to_tensor(dtype=torch.float32)
         return d.mean().cpu().item()  # type: ignore[no-any-return]
 
     @property
@@ -1356,7 +1374,7 @@ class SmoothedValue:
 
     @property
     def max(self) -> float:
-        return torch.tensor(self.deque).max().cpu().item()  # type: ignore[no-any-return]
+        return self._deque_to_tensor().max().cpu().item()  # type: ignore[no-any-return]
 
     @property
     def value(self) -> float:
@@ -1684,8 +1702,7 @@ def init_training(
         torch.backends.cudnn.benchmark = True
 
     if args.seed is not None:
-        # Offset by rank, otherwise all ranks draw the same augmentations, masks, stochastic depth, etc.
-        set_random_seeds(args.seed + args.rank)
+        set_random_seeds(args.seed + (args.resume_epoch or 0) * args.world_size + args.rank)
 
     if args.non_interactive is True or is_global_primary(args) is False:
         disable_tqdm = True
@@ -2024,6 +2041,16 @@ def freeze_batchnorm2d(module: torch.nn.Module) -> torch.nn.Module:
                 res.add_module(name, new_child)
 
     return res
+
+
+def disable_dropout(module: torch.nn.Module) -> None:
+    """
+    Disable dropout, stochastic depth and DropBlock in-place, without changing the train / eval mode
+    """
+
+    for m in module.modules():
+        if isinstance(m, (torch.nn.modules.dropout._DropoutNd, StochasticDepth, DropBlock2d)):
+            m.p = 0.0
 
 
 def replace_module(

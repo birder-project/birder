@@ -262,6 +262,9 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     for p in net.target_encoder.parameters():
         p.requires_grad_(False)
 
+    # The teacher stays in train mode (BatchNorm uses batch statistics), only its dropout is disabled
+    training_utils.disable_dropout(net.target_encoder)
+
     # Same seed on all ranks keeps the teacher replicas identical (on identical device types),
     # the resume epoch offset gives each resumed session a fresh rounding stream
     teacher_stochastic_rounding = args.no_teacher_stochastic_rounding is False
@@ -773,7 +776,7 @@ def validate_args(args: argparse.Namespace) -> None:
         if args.batch_size % 8 != 0:
             raise cli.ValidationError("--moe-training requires local --batch-size to be divisible by 8")
         if args.drop_last is False:
-            raise cli.ValidationError("--moe-training requires --drop-last")
+            raise cli.ValidationError("--moe-training cannot be used with --no-drop-last")
 
 
 def args_from_dict(**kwargs: Any) -> argparse.Namespace:

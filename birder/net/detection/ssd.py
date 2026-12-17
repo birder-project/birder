@@ -31,6 +31,7 @@ from birder.net.detection.base import DetectionBaseNet
 from birder.net.detection.base import ImageList
 from birder.net.detection.base import Matcher
 from birder.net.detection.base import clip_boxes_to_image
+from birder.net.detection.base import upcast_reduced_precision
 
 
 class SSDMatcher(Matcher):
@@ -154,7 +155,7 @@ class DefaultBoxGenerator(nn.Module):
     def forward(self, image_list: ImageList, feature_maps: list[torch.Tensor]) -> list[torch.Tensor]:
         grid_sizes = [feature_map.shape[-2:] for feature_map in feature_maps]
         image_size = image_list.tensors.shape[-2:]
-        dtype = feature_maps[0].dtype
+        dtype = torch.promote_types(feature_maps[0].dtype, torch.float32)
         device = feature_maps[0].device
         default_boxes = self._grid_default_boxes(grid_sizes, image_size, dtype=dtype)
         default_boxes = default_boxes.to(device)
@@ -437,7 +438,7 @@ class SSD(DetectionBaseNet):
         image_sizes: torch.Tensor,
     ) -> list[dict[str, torch.Tensor]]:
         bbox_regression = head_outputs["bbox_regression"]
-        pred_scores = F.softmax(head_outputs["cls_logits"], dim=-1)
+        pred_scores = F.softmax(upcast_reduced_precision(head_outputs["cls_logits"]), dim=-1)
 
         num_classes = pred_scores.size(-1)
         device = pred_scores.device

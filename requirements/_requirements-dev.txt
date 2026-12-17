@@ -23,11 +23,11 @@ pytest
 requests~=2.34.2
 safetensors~=0.8.0
 setuptools
-# tensorrt~=11.2.1.2
+# tensorrt~=11.4.0.106
 torchprofile==0.1.0
 twine~=7.0.0
 types-requests~=2.33.0
 # umap-learn~=0.5.12
 unidecode
-urllib3~=2.8.0
+urllib3~=2.8.1
 wheel

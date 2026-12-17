@@ -582,7 +582,8 @@ class ViT_SAM(DetectorBackbone):
         # Remove classifier weights
         if "classifier.weight" in state_dict:
             del state_dict["classifier.weight"]
-            del state_dict["classifier.bias"]
+            if "classifier.bias" in state_dict:
+                del state_dict["classifier.bias"]
 
         seq_length = (self.size[0] // self.patch_size) * (self.size[1] // self.patch_size)
 

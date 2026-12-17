@@ -33,6 +33,7 @@ from birder.common import training_utils
 from birder.model_registry import registry
 from birder.net.base import DetectorBackbone
 from birder.net.detection.base import DetectionBaseNet
+from birder.net.detection.base import upcast_reduced_precision
 from birder.net.detection.detr import PositionEmbeddingSine
 from birder.net.detection.hungarian_matcher import HungarianMatcher
 from birder.ops.msda import MultiScaleDeformableAttention as MSDA
@@ -342,7 +343,7 @@ class DeformableTransformerDecoder(nn.Module):
             )
 
             if self.box_refine is True:
-                tmp = bbox_embed(output)
+                tmp = upcast_reduced_precision(bbox_embed(output))
                 if reference_points.shape[-1] == 4:
                     new_reference_points = tmp + inverse_sigmoid(reference_points)
                     new_reference_points = new_reference_points.sigmoid()
@@ -464,7 +465,7 @@ class DeformableTransformer(nn.Module):
         query_embed, tgt = torch.split(query_embed, C, dim=1)
         query_embed = query_embed.unsqueeze(0).expand(B, -1, -1)
         tgt = tgt.unsqueeze(0).expand(B, -1, -1)
-        reference_points = self.reference_points(query_embed).sigmoid()
+        reference_points = upcast_reduced_precision(self.reference_points(query_embed)).sigmoid()
 
         # Decoder
         hs, inter_references = self.decoder(
@@ -768,7 +769,7 @@ class Deformable_DETR(DetectionBaseNet):
 
             reference = inverse_sigmoid(reference)
             outputs_class = class_embed(hs[lvl])
-            tmp = bbox_embed(hs[lvl])
+            tmp = upcast_reduced_precision(bbox_embed(hs[lvl]))
             if reference.shape[-1] == 4:
                 tmp += reference
             else:

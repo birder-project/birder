@@ -83,6 +83,20 @@ class TestLayers(unittest.TestCase):
                 )
                 torch.testing.assert_close(actual, expected)
 
+    def test_moe_expert_state_dict(self) -> None:
+        for bias in (False, True):
+            with self.subTest(bias=bias):
+                source = layers.MoE_FFN(7, 11, bias=bias, num_routed_experts=3)
+                grouped = layers.MoE_FFN(7, 11, bias=bias, num_routed_experts=3, grouped_token_choice=True)
+                restored = layers.MoE_FFN(7, 11, bias=bias, num_routed_experts=3)
+
+                grouped.load_state_dict(source.state_dict())
+                expected = layers.group_experts(source.routed_experts)
+                torch.testing.assert_close(grouped.routed_experts.state_dict(), expected.state_dict(), rtol=0, atol=0)
+
+                restored.load_state_dict(grouped.state_dict())
+                torch.testing.assert_close(restored.state_dict(), source.state_dict(), rtol=0, atol=0)
+
     def test_soft_moe_ffn(self) -> None:
         soft_moe_ffn = layers.SoftMoE_FFN(8, 16, num_experts=3, num_slots=2)
         out = soft_moe_ffn(torch.rand(2, 5, 8))

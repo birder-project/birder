@@ -618,8 +618,9 @@ class RT_DETRDecoder(nn.Module):
         valid_ratios: Optional[torch.Tensor] = None,
         memory_padding_mask: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        dtype = torch.promote_types(memory.dtype, torch.float32)
         anchors, valid_mask = self._generate_anchors(
-            spatial_shapes, valid_ratios=valid_ratios, device=memory.device, dtype=memory.dtype
+            spatial_shapes, valid_ratios=valid_ratios, device=memory.device, dtype=dtype
         )
         if memory_padding_mask is not None:
             valid_mask = valid_mask & ~memory_padding_mask.unsqueeze(-1)
@@ -678,7 +679,7 @@ class RT_DETRDecoder(nn.Module):
         valid_ratios: Optional[torch.Tensor] = None
         if padding_mask is not None:
             valid_ratios = torch.stack([self._get_valid_ratio(mask) for mask in padding_mask], dim=1)
-            valid_ratios = valid_ratios.to(device=memory.device, dtype=memory.dtype)
+            valid_ratios = valid_ratios.to(device=memory.device)
 
         # Get decoder input (query selection)
         target, init_ref_points_unact, enc_topk_bboxes, enc_topk_logits = self._get_decoder_input(
@@ -702,7 +703,7 @@ class RT_DETRDecoder(nn.Module):
         for layer_idx, (decoder_layer, bbox_head, class_head) in enumerate(
             zip(self.layers, self.bbox_embed, self.class_embed)
         ):
-            query_pos = self.query_pos_head(reference_points_detached)
+            query_pos = self.query_pos_head(reference_points_detached.to(target.dtype))
             if valid_ratios is None:
                 reference_points_input = reference_points_detached.unsqueeze(2).expand(-1, -1, len(spatial_shapes), -1)
             else:

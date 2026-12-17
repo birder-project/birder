@@ -15,7 +15,6 @@ import numpy as np
 import torch
 import torchvision.transforms.v2.functional as F
 from torch.utils.data import DataLoader
-from torch.utils.data.dataloader import default_collate
 from torchvision.datasets import ImageFolder
 
 from birder.common import cli
@@ -23,6 +22,7 @@ from birder.common import fs_ops
 from birder.common import masking
 from birder.common import training_cli
 from birder.conf import settings
+from birder.data.collators.classification import MixupCutmixCollator
 from birder.data.collators.naflex import NaFlexBatchProcessor
 from birder.data.collators.naflex import NaFlexBatchSpec
 from birder.data.collators.naflex import NaFlexMixupTrainingCollator
@@ -241,12 +241,8 @@ def show_iterator(args: argparse.Namespace) -> None:
             else:
                 collate_fn = naflex_collator
         else:
-            t = get_mixup_cutmix(args.mixup_alpha, num_outputs, args.cutmix, prob=args.mixup_cutmix_prob)
-
-            def mixup_cutmix_collate_fn(batch: Any) -> Any:
-                return t(*default_collate(batch))
-
-            collate_fn = mixup_cutmix_collate_fn
+            mixup_cutmix = get_mixup_cutmix(args.mixup_alpha, num_outputs, args.cutmix, prob=args.mixup_cutmix_prob)
+            collate_fn = MixupCutmixCollator(mixup_cutmix)
 
         if args.wds is True:
             wds_batcher: Optional[Callable[..., Iterator[tuple[Any, ...]]]] = None

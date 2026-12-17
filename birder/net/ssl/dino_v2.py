@@ -103,6 +103,39 @@ class DINOHead(nn.Module):
         self.last_layer.zero_grad()
 
 
+def resize_sinkhorn_queue_state(module: nn.Module, state_dict: dict[str, Any], prefix: str, *_args: Any) -> None:
+    queue_key = prefix + "queue"
+    extra_state_key = prefix + "_extra_state"
+    if queue_key not in state_dict or extra_state_key not in state_dict:
+        return
+
+    queue: torch.Tensor = state_dict[queue_key]
+    if queue.size(0) == module.queue_size or queue.size(1) != module.queue.size(1):
+        return
+
+    state = state_dict[extra_state_key]
+    queue_ptr = int(state["queue_ptr"])
+    num_saved = queue.size(0) if bool(state["queue_full"]) is True else queue_ptr
+    num_entries = min(num_saved, module.queue_size)
+
+    # Copy the most recent entries (ending just before queue_ptr) in chronological order
+    resized_queue = queue.new_zeros(module.queue_size, queue.size(1))
+    start = queue_ptr - num_entries
+    if start >= 0:
+        resized_queue[:num_entries] = queue[start:queue_ptr]
+    else:
+        # Wrapped, the older part sits at the end of the saved queue
+        resized_queue[:-start] = queue[start:]
+        resized_queue[-start:num_entries] = queue[:queue_ptr]
+
+    state_dict[queue_key] = resized_queue
+    state_dict[extra_state_key] = {
+        **state,
+        "queue_ptr": num_entries % module.queue_size,
+        "queue_full": num_entries == module.queue_size,
+    }
+
+
 class SinkhornQueue(nn.Module):
     def __init__(self, queue_size: int, dim: int) -> None:
         super().__init__()
@@ -111,6 +144,7 @@ class SinkhornQueue(nn.Module):
         self.queue = nn.Buffer(torch.empty(queue_size, dim))
         self._queue_ptr = 0
         self._queue_full = False
+        self.register_load_state_dict_pre_hook(resize_sinkhorn_queue_state)
 
     def get_extra_state(self) -> dict[str, int | bool]:
         return {
@@ -233,7 +267,7 @@ class DINOLoss(nn.Module):
         s = torch.stack(student_output_list, 0).float()
         t = torch.stack(teacher_out_softmax_centered_list, 0).float()
         lsm = F.log_softmax(s / self.student_temp, dim=-1)
-        loss = -(torch.einsum("tbk,sbk->tsb", t, lsm).mean(-1).sum())
+        loss = -torch.sum(t.sum(dim=0) * lsm.sum(dim=0), dim=-1).mean()
 
         return loss
 

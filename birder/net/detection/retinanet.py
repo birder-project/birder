@@ -32,6 +32,7 @@ from birder.net.detection.base import BoxCoder
 from birder.net.detection.base import DetectionBaseNet
 from birder.net.detection.base import Matcher
 from birder.net.detection.base import clip_boxes_to_image
+from birder.net.detection.base import upcast_reduced_precision
 from birder.ops.soft_nms import SoftNMS
 
 
@@ -409,7 +410,7 @@ class RetinaNet(DetectionBaseNet):
                 num_classes = logits_per_level.shape[-1]
 
                 # Remove low scoring boxes
-                scores_per_level = torch.sigmoid(logits_per_level).flatten()
+                scores_per_level = torch.sigmoid(upcast_reduced_precision(logits_per_level)).flatten()
                 keep_idxs = scores_per_level > self.score_thresh
                 scores_per_level = scores_per_level[keep_idxs]
                 topk_idxs = torch.where(keep_idxs)[0]

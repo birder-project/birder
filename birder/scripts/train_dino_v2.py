@@ -309,7 +309,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     dino_loss = DINOLoss(args.dino_out_dim, student_temp=0.1, center_momentum=0.9, queue_size=args.sinkhorn_queue_size)
     koleo_loss = KoLeoLoss()
     ibot_patch_loss = iBOTPatchLoss(
-        args.ibot_out_dim, student_temp=0.1, center_momentum=0.9, queue_size=args.sinkhorn_queue_size
+        args.ibot_out_dim, student_temp=0.1, center_momentum=0.9, queue_size=args.ibot_sinkhorn_queue_size
     )
 
     net = torch.nn.ModuleDict(
@@ -599,11 +599,14 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     # Gradient scaler and AMP related tasks
     scaler, amp_dtype = training_utils.get_amp_scaler(device, args.amp, args.amp_dtype)
 
-    if amp_dtype is not None and args.sinkhorn_queue_size is not None:
-        assert dino_loss.sinkhorn_queue is not None
-        assert ibot_patch_loss.sinkhorn_queue is not None
-        dino_loss.sinkhorn_queue.to(amp_dtype)
-        ibot_patch_loss.sinkhorn_queue.to(amp_dtype)
+    if amp_dtype is not None and (args.sinkhorn_queue_size is not None or args.ibot_sinkhorn_queue_size is not None):
+        if args.sinkhorn_queue_size is not None:
+            assert dino_loss.sinkhorn_queue is not None
+            dino_loss.sinkhorn_queue.to(amp_dtype)
+        if args.ibot_sinkhorn_queue_size is not None:
+            assert ibot_patch_loss.sinkhorn_queue is not None
+            ibot_patch_loss.sinkhorn_queue.to(amp_dtype)
+
         logger.debug(f"Using {amp_dtype} storage for Sinkhorn queues")
 
     # The same seed on all ranks keeps replicated tensors identical (on identical device types),
@@ -797,7 +800,7 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
             running_dino_center_drift.clear()
             running_ibot_center_drift.clear()
 
-        if args.sinkhorn_queue_size is not None:
+        if args.sinkhorn_queue_size is not None or args.ibot_sinkhorn_queue_size is not None:
             queue_active = epoch > args.sinkhorn_queue_warmup_epochs
             dino_loss.set_queue_active(queue_active)
             ibot_patch_loss.set_queue_active(queue_active)
@@ -1395,7 +1398,14 @@ def get_args_parser() -> argparse.ArgumentParser:
         default="centering",
         help="algorithm for centering",
     )
-    parser.add_argument("--sinkhorn-queue-size", type=int, help="per-process queue size (in samples) for Sinkhorn")
+    parser.add_argument(
+        "--sinkhorn-queue-size", type=int, help="per-process queue size (in samples) for the DINO Sinkhorn target"
+    )
+    parser.add_argument(
+        "--ibot-sinkhorn-queue-size",
+        type=int,
+        help="per-process queue size (in masked patches) for the iBOT Sinkhorn target",
+    )
     parser.add_argument(
         "--sinkhorn-queue-warmup-epochs",
         type=int,
@@ -1450,11 +1460,17 @@ def validate_args(args: argparse.Namespace) -> None:
         raise cli.ValidationError(
             "--layer-decay cannot be used with the composite DINO v2 model, use --backbone-layer-decay"
         )
+    if args.centering != "sinkhorn_knopp" and (
+        args.sinkhorn_queue_size is not None or args.ibot_sinkhorn_queue_size is not None
+    ):
+        raise cli.ValidationError(
+            "--sinkhorn-queue-size and --ibot-sinkhorn-queue-size require --centering sinkhorn_knopp"
+        )
     if args.moe_training is True:
         if args.batch_size % 8 != 0:
             raise cli.ValidationError("--moe-training requires local --batch-size to be divisible by 8")
         if args.drop_last is False:
-            raise cli.ValidationError("--moe-training requires --drop-last")
+            raise cli.ValidationError("--moe-training cannot be used with --no-drop-last")
 
 
 def args_from_dict(**kwargs: Any) -> argparse.Namespace:

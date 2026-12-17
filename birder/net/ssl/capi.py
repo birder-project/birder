@@ -67,6 +67,44 @@ def sinkhorn_knopp_(M: torch.Tensor, temp: float, n_iterations: int, eps: float 
     return M
 
 
+def resize_sinkhorn_queue_state(module: nn.Module, state_dict: dict[str, Any], prefix: str, *_args: Any) -> None:
+    queue_key = prefix + "queue"
+    queue_ptr_key = prefix + "queue_ptr"
+    queue_full_key = prefix + "queue_full"
+    if queue_key not in state_dict or queue_ptr_key not in state_dict or queue_full_key not in state_dict:
+        return
+
+    # Position wise queues are (seq_len, queue_size, dim), view the queue dimension first
+    queue_dim = 1 if module.position_wise is True else 0
+    queue: torch.Tensor = state_dict[queue_key]
+    saved_queue = queue.movedim(queue_dim, 0)
+    if saved_queue.size(0) == module.queue_size:
+        return
+    if saved_queue.size()[1:] != module.queue.movedim(queue_dim, 0).size()[1:]:
+        return
+
+    queue_ptr = int(state_dict[queue_ptr_key].item())
+    num_saved = saved_queue.size(0) if bool(state_dict[queue_full_key].item()) is True else queue_ptr
+    num_entries = min(num_saved, module.queue_size)
+
+    # Copy the most recent entries (ending just before queue_ptr) in chronological order
+    resized_shape = list(queue.size())
+    resized_shape[queue_dim] = module.queue_size
+    resized_queue = queue.new_zeros(resized_shape)
+    resized_view = resized_queue.movedim(queue_dim, 0)
+    start = queue_ptr - num_entries
+    if start >= 0:
+        resized_view[:num_entries] = saved_queue[start:queue_ptr]
+    else:
+        # Wrapped, the older part sits at the end of the saved queue
+        resized_view[:-start] = saved_queue[start:]
+        resized_view[-start:num_entries] = saved_queue[:queue_ptr]
+
+    state_dict[queue_key] = resized_queue
+    state_dict[queue_ptr_key] = torch.full_like(state_dict[queue_ptr_key], num_entries % module.queue_size)
+    state_dict[queue_full_key] = torch.full_like(state_dict[queue_full_key], num_entries == module.queue_size)
+
+
 class SinkhornQueue(nn.Module):
     """
     Per-process queue of past teacher outputs for the Sinkhorn-Knopp normalization
@@ -95,6 +133,7 @@ class SinkhornQueue(nn.Module):
         # guard on each pointer value and trigger recompiles
         self.queue_ptr = nn.Buffer(torch.zeros(1, dtype=torch.long))
         self.queue_full = nn.Buffer(torch.zeros(1, dtype=torch.bool))
+        self.register_load_state_dict_pre_hook(resize_sinkhorn_queue_state)
 
     def set_active(self, active: bool) -> None:
         self.active = active

@@ -23,6 +23,7 @@ from birder.net.detection._yolo_anchors import resolve_anchor_groups
 from birder.net.detection.base import DetectionBaseNet
 from birder.net.detection.base import ImageList
 from birder.net.detection.base import clip_boxes_to_image
+from birder.net.detection.base import upcast_reduced_precision
 
 
 def decode_predictions(
@@ -58,8 +59,10 @@ def decode_predictions(
     stride_h = strides[0]
     stride_w = strides[1]
 
-    predictions = predictions.view(N, num_anchors, 5 + num_classes, H, W)
-    predictions = predictions.permute(0, 3, 4, 1, 2).contiguous()
+    # Upcast reduced precision while changing the layout, to copy the predictions only once
+    dtype = torch.promote_types(predictions.dtype, torch.float32)
+    predictions = predictions.view(N, num_anchors, 5 + num_classes, H, W).permute(0, 3, 4, 1, 2)
+    predictions = predictions.to(dtype=dtype, memory_format=torch.contiguous_format).contiguous()
 
     # Decode center coordinates
     pred_xy = torch.sigmoid(predictions[..., :2])
@@ -121,7 +124,7 @@ class YOLOAnchorGenerator(nn.Module):
         """
 
         device = feature_maps[0].device
-        dtype = feature_maps[0].dtype
+        dtype = torch.promote_types(feature_maps[0].dtype, torch.float32)
         image_size = image_list.tensors.shape[-2:]
 
         all_anchors: list[torch.Tensor] = []
@@ -408,22 +411,23 @@ class YOLO_v3(DetectionBaseNet):
         num_anchors = anchors.size(0)
 
         prediction = prediction.view(N, num_anchors, 5 + self.num_classes, H, W)
-        prediction = prediction.permute(0, 1, 3, 4, 2).contiguous()
+        prediction = prediction.permute(0, 1, 3, 4, 2)
+        pred_coords = upcast_reduced_precision(prediction[..., :4])
 
         grid_y, grid_x = torch.meshgrid(
-            torch.arange(H, device=prediction.device, dtype=prediction.dtype),
-            torch.arange(W, device=prediction.device, dtype=prediction.dtype),
+            torch.arange(H, device=pred_coords.device, dtype=pred_coords.dtype),
+            torch.arange(W, device=pred_coords.device, dtype=pred_coords.dtype),
             indexing="ij",
         )
 
-        pred_xy = torch.sigmoid(prediction[..., :2])
+        pred_xy = torch.sigmoid(pred_coords[..., :2])
         pred_x = (pred_xy[..., 0] + grid_x.view(1, 1, H, W)) * stride_w
         pred_y = (pred_xy[..., 1] + grid_y.view(1, 1, H, W)) * stride_h
 
         anchor_w = anchors[:, 0].view(num_anchors, 1, 1)
         anchor_h = anchors[:, 1].view(num_anchors, 1, 1)
-        pred_w = torch.exp(prediction[..., 2]) * anchor_w
-        pred_h = torch.exp(prediction[..., 3]) * anchor_h
+        pred_w = torch.exp(pred_coords[..., 2]) * anchor_w
+        pred_h = torch.exp(pred_coords[..., 3]) * anchor_h
 
         return torch.stack(
             [
@@ -535,6 +539,7 @@ class YOLO_v3(DetectionBaseNet):
                 gi = grid_x.long().clamp(0, W - 1)
                 gj = grid_y.long().clamp(0, H - 1)
 
+                # The loss compares raw predictions, so the targets keep their dtype
                 # Target offsets (relative to grid cell)
                 tx = (grid_x - gi.float()).to(dtype)
                 ty = (grid_y - gj.float()).to(dtype)

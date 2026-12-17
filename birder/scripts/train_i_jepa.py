@@ -329,6 +329,9 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     for p in target_encoder.parameters():
         p.requires_grad_(False)
 
+    # The teacher stays in train mode, only its dropout is disabled
+    training_utils.disable_dropout(target_encoder)
+
     # Learning rate scaling
     lr = training_utils.scale_lr(args)
 

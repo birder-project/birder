@@ -134,6 +134,8 @@ class ReXNet_Lite(DetectorBackbone):
     ) -> None:
         super().__init__(input_channels, num_classes, config=config, size=size)
         assert self.config is not None, "must set config"
+        assert "head_bias" not in self.config, "head_bias customization is not supported"
+        assert "mlp_head" not in self.config, "mlp_head customization is not supported"
 
         initial_channels = 16
         final_channels = 164

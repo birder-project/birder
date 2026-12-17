@@ -28,6 +28,7 @@ from birder.net.detection.base import DetectionBaseNet
 from birder.net.detection.base import ImageList
 from birder.net.detection.base import Matcher
 from birder.net.detection.base import clip_boxes_to_image
+from birder.net.detection.base import upcast_reduced_precision
 
 
 class BalancedPositiveNegativeSampler:
@@ -326,7 +327,7 @@ class RegionProposalNetwork(nn.Module):
         levels = levels[batch_idx, top_n_idx]
         proposals = proposals[batch_idx, top_n_idx]
 
-        objectness_prob = torch.sigmoid(objectness)
+        objectness_prob = torch.sigmoid(upcast_reduced_precision(objectness))
 
         final_boxes = []
         final_scores = []
@@ -674,7 +675,7 @@ class RoIHeads(nn.Module):
         boxes_per_image = [boxes_in_image.shape[0] for boxes_in_image in proposals]
         pred_boxes = self.box_coder.decode(box_regression, proposals)
 
-        pred_scores = F.softmax(class_logits, -1)
+        pred_scores = F.softmax(upcast_reduced_precision(class_logits), -1)
 
         pred_boxes_list = pred_boxes.split(boxes_per_image, 0)
         pred_scores_list = pred_scores.split(boxes_per_image, 0)
@@ -751,7 +752,19 @@ class RoIHeads(nn.Module):
 
         image_shapes: list[tuple[int, int]] = [(int(s[0]), int(s[1])) for s in image_sizes]  # TorchScript
 
-        box_features = self.box_roi_pool(features, proposals, image_shapes)
+        # RoI align requires the features and the boxes to share a dtype, autocast already handles it
+        if torch.jit.is_scripting():
+            autocast_enabled = False  # The autocast check is not supported in TorchScript
+        else:
+            autocast_enabled = torch.is_autocast_enabled(proposals[0].device.type)
+
+        if autocast_enabled is True:
+            box_features = self.box_roi_pool(features, proposals, image_shapes)
+        else:
+            feature_dtype = list(features.values())[0].dtype
+            roi_features = {name: feature.to(proposals[0].dtype) for name, feature in features.items()}
+            box_features = self.box_roi_pool(roi_features, proposals, image_shapes).to(feature_dtype)
+
         box_features = self.box_head(box_features)
         class_logits, box_regression = self.box_predictor(box_features)
 

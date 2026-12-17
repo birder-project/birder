@@ -1110,7 +1110,7 @@ def validate_args(args: argparse.Namespace) -> None:
         if args.batch_size % 8 != 0:
             raise cli.ValidationError("--moe-training requires local --batch-size to be divisible by 8")
         if args.drop_last is False:
-            raise cli.ValidationError("--moe-training requires --drop-last")
+            raise cli.ValidationError("--moe-training cannot be used with --no-drop-last")
 
 
 def args_from_dict(**kwargs: Any) -> argparse.Namespace:

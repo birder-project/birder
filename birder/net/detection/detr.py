@@ -26,6 +26,7 @@ from birder.common import training_utils
 from birder.model_registry import registry
 from birder.net.base import DetectorBackbone
 from birder.net.detection.base import DetectionBaseNet
+from birder.net.detection.base import upcast_reduced_precision
 from birder.net.detection.hungarian_matcher import HungarianMatcher
 from birder.ops.soft_nms import SoftNMS
 
@@ -439,7 +440,7 @@ class DETR(DetectionBaseNet):
         pos = self.pos_enc(x, masks).to(x.dtype)
         hs = self.transformer(self.input_proj(x), self.query_embed.weight, pos_embed=pos, mask=masks)
         outputs_class = self.class_embed(hs)
-        outputs_coord = self.bbox_embed(hs).sigmoid()
+        outputs_coord = upcast_reduced_precision(self.bbox_embed(hs)).sigmoid()
 
         return (outputs_class, outputs_coord)
 

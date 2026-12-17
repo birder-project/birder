@@ -455,7 +455,8 @@ class HieraDet(DetectorBackbone, PreTrainEncoder, MaskedTokenRetentionMixin):
         # Remove classifier weights
         if "classifier.weight" in state_dict:
             del state_dict["classifier.weight"]
-            del state_dict["classifier.bias"]
+            if "classifier.bias" in state_dict:
+                del state_dict["classifier.bias"]
 
         # Adjust pos_embed_win
         if self.pos_embed.size(3) != state_dict["pos_embed"].size(3):

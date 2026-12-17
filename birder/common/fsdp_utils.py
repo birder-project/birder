@@ -239,6 +239,10 @@ def load_full_optimizer_state_dict(
             "allow_missing_state requires the full optimizer state on every rank (broadcast_from_rank0=False)"
         )
 
+    if broadcast_from_rank0 is False and len(optimizer_state["state"]) == 0:
+        optimizer.load_state_dict(optimizer_state)
+        return
+
     relaxed_params: list[torch.Tensor] = []
     if strict is True and allow_missing_state is not None:
         optimized = {id(p) for group in optimizer.param_groups for p in group["params"]}

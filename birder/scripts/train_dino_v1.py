@@ -471,6 +471,9 @@ def train(args: argparse.Namespace, overrides: Optional[TrainOverrides] = None) 
     for p in teacher.parameters():
         p.requires_grad_(False)
 
+    # The teacher stays in train mode (BatchNorm uses batch statistics), only its dropout is disabled
+    training_utils.disable_dropout(teacher)
+
     # Only trainable student parameters update the teacher (frozen encoder parts are skipped)
     teacher_ema_params: list[torch.Tensor] = []
     student_ema_params: list[torch.Tensor] = []
@@ -1000,7 +1003,7 @@ def validate_args(args: argparse.Namespace) -> None:
         if args.batch_size % 8 != 0:
             raise cli.ValidationError("--moe-training requires local --batch-size to be divisible by 8")
         if args.drop_last is False:
-            raise cli.ValidationError("--moe-training requires --drop-last")
+            raise cli.ValidationError("--moe-training cannot be used with --no-drop-last")
 
 
 def args_from_dict(**kwargs: Any) -> argparse.Namespace:
