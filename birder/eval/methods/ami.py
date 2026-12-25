@@ -78,7 +78,7 @@ def evaluate_ami(
     if l2_normalize_features is True:
         features = l2_normalize(features)
 
-    reducer = umap.UMAP(  # type: ignore[attr-defined]
+    reducer = umap.UMAP(
         n_neighbors=15,
         n_components=umap_dim,
         min_dist=0.0,
