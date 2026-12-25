@@ -23,7 +23,7 @@ Birder provides flexibility in converting models to different formats, each serv
 - **TorchScript (--pts)**: For deployment in production environments that support TorchScript
 - **TorchScript lite interpreter (--lite)**: For deployment on mobile or edge devices with limited resources
 - **pt2 (--pt2)**: The standardized model representation in PyTorch 2.0, offering improved performance and compatibility
-- **ExecuTorch (--pte)**: A full precision `.pte` model lowered for the XNNPACK CPU backend
+- **ExecuTorch (--pte)**: A `.pte` model lowered for the XNNPACK CPU backend
 - **Torch-TensorRT (--trt)**: For TensorRT-accelerated CUDA deployment, saved as an exported-program pt2 file
 - **ONNX (--onnx)**: For cross-platform machine learning interoperability
 - **Safetensors (--st)**: For a safer and potentially faster model storage format

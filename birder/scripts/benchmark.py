@@ -1,4 +1,5 @@
 import argparse
+import json
 import logging
 import multiprocessing as mp
 import signal
@@ -57,9 +58,11 @@ def init_plain_model(
     input_channels = sample_shape[1]
     if args.backbone is not None:
         backbone = registry.net_factory(args.backbone, args.num_classes, input_channels, size=size)
-        net = registry.detection_net_factory(model_name, args.num_classes, backbone, size=size)
+        net = registry.detection_net_factory(
+            model_name, args.num_classes, backbone, config=args.model_config, size=size
+        )
     else:
-        net = registry.net_factory(model_name, args.num_classes, input_channels, size=size)
+        net = registry.net_factory(model_name, args.num_classes, input_channels, config=args.model_config, size=size)
 
     net.to(device, dtype=model_dtype)
     if args.channels_last is True:
@@ -228,7 +231,9 @@ def memory_benchmark(sample_shape: tuple[int, ...], model_spec: str | WeightsSpe
         net = init_weights_model(model_spec, device, args)
 
     else:
-        net, _ = birder.load_pretrained_model(model_name, inference=True, device=device, dtype=model_dtype)
+        net, _ = birder.load_pretrained_model(
+            model_name, inference=True, device=device, dtype=model_dtype, custom_config=args.model_config
+        )
         if args.size is not None:
             size = (sample_shape[2], sample_shape[3])
             net.adjust_size(size)
@@ -247,6 +252,23 @@ def memory_benchmark(sample_shape: tuple[int, ...], model_spec: str | WeightsSpe
                 net(sample)
 
     return torch.cuda.max_memory_allocated(device)  # type: ignore[no-any-return]
+
+
+def benchmark_identity(model_name: str, device: torch.device, size: int, args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "model_name": model_name,
+        "model_config": json.dumps(args.model_config or {}, sort_keys=True, separators=(",", ":")),
+        "device": device.type,
+        "single_thread": args.single_thread,
+        "compile": args.compile,
+        "model_dtype": args.model_dtype,
+        "amp": args.amp,
+        "fast_matmul": args.fast_matmul,
+        "channels_last": args.channels_last,
+        "size": size,
+        "max_batch_size": args.max_batch_size,
+        "memory": args.memory,
+    }
 
 
 def run_model_benchmark(
@@ -283,7 +305,9 @@ def run_model_benchmark(
         elif args.plain is True:
             net = init_plain_model(model_name, sample_shape, device, args)
         else:
-            net, _ = birder.load_pretrained_model(model_name, inference=True, device=device, dtype=model_dtype)
+            net, _ = birder.load_pretrained_model(
+                model_name, inference=True, device=device, dtype=model_dtype, custom_config=args.model_config
+            )
             if args.size is not None:
                 net.adjust_size((sample_shape[2], sample_shape[3]))
             if args.channels_last is True:
@@ -308,17 +332,7 @@ def run_model_benchmark(
         )
 
     return {
-        "model_name": model_name,
-        "device": device.type,
-        "single_thread": args.single_thread,
-        "compile": args.compile,
-        "model_dtype": args.model_dtype,
-        "amp": args.amp,
-        "fast_matmul": args.fast_matmul,
-        "channels_last": args.channels_last,
-        "size": sample_shape[2],
-        "max_batch_size": args.max_batch_size,
-        "memory": args.memory,
+        **benchmark_identity(model_name, device, sample_shape[2], args),
         "torch_version": torch.__version__,
         "samples_per_sec": samples_per_sec,
         "peak_memory": peak_memory,
@@ -375,6 +389,9 @@ def benchmark(args: argparse.Namespace) -> None:
     elif benchmark_path.exists() is True:
         logger.info(f"Loading {benchmark_path}...")
         existing_df = pl.read_csv(benchmark_path)
+        if "model_config" not in existing_df.columns:
+            logger.error(f"{benchmark_path} lacks the model_config column. Use a new --suffix to start a new CSV.")
+            raise SystemExit(1)
     else:
         existing_df = None
 
@@ -434,22 +451,8 @@ def benchmark(args: argparse.Namespace) -> None:
 
         # Check if model already benchmarked at this configuration
         if existing_df is not None:
-            combination_exists = existing_df.filter(
-                **{
-                    "model_name": model_name,
-                    "device": device.type,
-                    "single_thread": args.single_thread,
-                    "compile": args.compile,
-                    "model_dtype": args.model_dtype,
-                    "amp": args.amp,
-                    "fast_matmul": args.fast_matmul,
-                    "channels_last": args.channels_last,
-                    "size": size[0],
-                    "max_batch_size": args.max_batch_size,
-                    "memory": args.memory,
-                }
-            ).is_empty()
-            if combination_exists is False:
+            identity = benchmark_identity(model_name, device, size[0], args)
+            if existing_df.filter(**identity).is_empty() is False:
                 logger.info(f"Skipping {model_name}: configuration already exists in {benchmark_path}")
                 continue
 
@@ -543,6 +546,14 @@ def get_args_parser() -> argparse.ArgumentParser:
     parser.add_argument("--weights", nargs="+", help="weight files to benchmark using sibling .json configs")
     parser.add_argument("--models", nargs="+", help="plain network names to benchmark")
     parser.add_argument("--plain", default=False, action="store_true", help="benchmark plain networks without weights")
+    parser.add_argument(
+        "--model-config",
+        action=cli.FlexibleDictAction,
+        help=(
+            "override the model default configuration, accepts key-value pairs or JSON "
+            "('drop_path_rate=0.2' or '{\"units\": [3, 24, 36, 3], \"dropout\": 0.2}'"
+        ),
+    )
     parser.add_argument("--backbone", type=str, help="backbone name for plain detection benchmarks")
     parser.add_argument(
         "--num-classes", type=int, default=0, metavar="N", help="number of classes for plain benchmarks"
@@ -612,6 +623,8 @@ def validate_args(args: argparse.Namespace) -> None:
         raise cli.ValidationError("--weights cannot be used with --filter")
     if len(args.weights) > 0 and args.models is not None:
         raise cli.ValidationError("--weights cannot be used with --models")
+    if len(args.weights) > 0 and args.model_config is not None:
+        raise cli.ValidationError("--weights cannot be used with --model-config")
     if args.plain is False and args.models is not None:
         raise cli.ValidationError("--models can only be used with --plain")
     if args.backbone is not None and args.plain is False:

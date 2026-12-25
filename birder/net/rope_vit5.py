@@ -82,6 +82,7 @@ class RoPEAttention(nn.Module):
         num_special_tokens: int,
         num_reg_tokens: int,
         qkv_bias: bool = True,
+        proj_bias: bool = True,
         qk_norm: bool = False,
         norm_layer: Callable[..., nn.Module] = nn.LayerNorm,
         norm_layer_eps: float = 1e-6,
@@ -106,7 +107,7 @@ class RoPEAttention(nn.Module):
             self.k_norm = nn.Identity()
 
         self.attn_drop = nn.Dropout(attn_drop)
-        self.proj = nn.Linear(dim, dim)
+        self.proj = nn.Linear(dim, dim, bias=proj_bias)
         self.proj_drop = nn.Dropout(proj_drop)
 
         # Weight initialization
@@ -181,6 +182,7 @@ class EncoderBlock(nn.Module):
         norm_layer_eps: float = 1e-6,
         mlp_layer: Callable[..., nn.Module] = FFN,
         qkv_bias: bool = True,
+        proj_bias: bool = True,
         qk_norm: bool = False,
         rope_rot_type: RoPERotationType = "standard",
     ) -> None:
@@ -199,6 +201,7 @@ class EncoderBlock(nn.Module):
             num_special_tokens=num_special_tokens,
             num_reg_tokens=num_reg_tokens,
             qkv_bias=qkv_bias,
+            proj_bias=proj_bias,
             qk_norm=qk_norm,
             norm_layer=norm_layer,
             norm_layer_eps=norm_layer_eps,
@@ -249,6 +252,7 @@ class Encoder(nn.Module):
         dpr: list[float],
         pre_norm: bool = False,
         qkv_bias: bool = True,
+        proj_bias: bool = True,
         qk_norm: bool = False,
         activation_layer: Callable[..., nn.Module] = nn.GELU,
         layer_scale_init_value: Optional[float] = None,
@@ -291,6 +295,7 @@ class Encoder(nn.Module):
                     norm_layer_eps=norm_layer_eps,
                     mlp_layer=mlp_layer,
                     qkv_bias=qkv_bias,
+                    proj_bias=proj_bias,
                     qk_norm=qk_norm,
                     rope_rot_type=rope_rot_type,
                 )
@@ -518,6 +523,7 @@ class RoPE_ViT5(DetectorBackbone, PreTrainEncoder, MaskedTokenOmissionMixin, Mas
         attn_pool_head: bool = self.config.get("attn_pool_head", False)
         attn_pool_type: str = self.config.get("attn_pool_type", "MultiHeadAttentionPool")
         attn_pool_num_heads: Optional[int] = self.config.get("attn_pool_num_heads", None)
+        attn_pool_mlp_dim: Optional[int] = self.config.get("attn_pool_mlp_dim", None)
         attn_pool_special_tokens: bool = self.config.get("attn_pool_special_tokens", False)
         attn_pool_norm_eps: float = self.config.get("attn_pool_norm_eps", 1e-5)
         attn_pool_act_layer_type: str = self.config.get("attn_pool_act_layer_type", "gelu")
@@ -695,10 +701,13 @@ class RoPE_ViT5(DetectorBackbone, PreTrainEncoder, MaskedTokenOmissionMixin, Mas
             else:
                 raise ValueError(f"Unknown attn_pool_type '{attn_pool_type}'")
 
+            if attn_pool_mlp_dim is None:
+                attn_pool_mlp_dim = mlp_dim
+
             self.attn_pool = attn_pool(
                 hidden_dim,
                 attn_pool_num_heads,
-                mlp_dim,
+                attn_pool_mlp_dim,
                 qkv_bias=True,
                 norm_eps=attn_pool_norm_eps,
                 activation_layer=get_activation_module(attn_pool_act_layer_type),

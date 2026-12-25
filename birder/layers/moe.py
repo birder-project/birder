@@ -456,21 +456,41 @@ class SigmoidTopKRouter(nn.Module):
     Normalized sigmoid top-k router with auxiliary-loss-free load balancing
 
     Paper "DeepSeek-V3 Technical Report" - https://arxiv.org/abs/2412.19437.
+
+    The optional z-score bias update follows the magnitude-aware variant described in
+    Paper "MoE-ViE: Mixture of Experts Vision Encoder for Efficient Image and Video Understanding" -
+    https://arxiv.org/abs/2608.17402.
     """
 
-    def __init__(self, dim: int, num_experts: int, top_k: int = 2, bias_update_speed: float = 0.001) -> None:
+    def __init__(
+        self,
+        dim: int,
+        num_experts: int,
+        top_k: int = 2,
+        bias_update_speed: float = 0.001,
+        bias_update_rule: Literal["sign", "z_score"] = "sign",
+    ) -> None:
         super().__init__()
         assert top_k >= 2, "top_k must be at least 2"
+        if bias_update_rule not in ("sign", "z_score"):
+            raise ValueError(f"Unknown bias_update_rule '{bias_update_rule}'")
 
         self.top_k = top_k
         self.bias_update_speed = bias_update_speed
+        self.bias_update_rule = bias_update_rule
         self.gate = nn.Linear(dim, num_experts, bias=False)
         self.expert_bias = nn.Buffer(torch.zeros(num_experts))
 
     @torch.no_grad()  # type: ignore[untyped-decorator]
     def update_expert_bias(self, expert_load: torch.Tensor) -> None:
         expert_load = expert_load.to(device=self.expert_bias.device, dtype=torch.float32)
-        update_direction = torch.sign(expert_load.mean() - expert_load)
+        load_error = expert_load.mean() - expert_load
+        if self.bias_update_rule == "sign":
+            update_direction = torch.sign(load_error)
+        else:
+            load_std = expert_load.std(correction=0).clamp_min(torch.finfo(load_error.dtype).tiny)
+            update_direction = load_error / load_std
+
         self.expert_bias.add_(update_direction.to(self.expert_bias.dtype), alpha=self.bias_update_speed)
 
         # Expert selection is invariant to a shared bias offset.
@@ -745,6 +765,7 @@ class MoE_FFN(BaseSparseMoE_FFN):
         grouped_token_choice: bool = False,
         top_k: int = 2,
         router_bias_update_speed: float = 0.001,
+        router_bias_update_rule: Literal["sign", "z_score"] = "sign",
         expert_choice_capacity_factor: float = 2.0,
     ) -> None:
         super().__init__()
@@ -759,6 +780,7 @@ class MoE_FFN(BaseSparseMoE_FFN):
                 num_routed_experts,
                 top_k=top_k,
                 bias_update_speed=router_bias_update_speed,
+                bias_update_rule=router_bias_update_rule,
             )
         elif routing_type == "expert_choice":
             self.router = ExpertChoiceRouter(

@@ -2058,12 +2058,18 @@ class TestSpecialFunctions(unittest.TestCase):
 
     @parameterized.expand(  # type: ignore[untyped-decorator]
         [
-            ("vit_moe_t16_4e1s1p_2k_last1o1", 4, (1, 2)),
-            ("rope_vit_moe_t16_4e1s_2k_last1_avg", 4, (2, 3)),
+            ("vit_moe_t16_4e1s1p_2k_last1o1", 4, (1, 2), "sign"),
+            ("vit_moe_t16_4e1s1p_2k_last1o1", 4, (1, 2), "z_score"),
+            ("rope_vit_moe_t16_4e1s_2k_last1_avg", 4, (2, 3), "sign"),
+            ("rope_vit_moe_t16_4e1s_2k_last1_avg", 4, (2, 3), "z_score"),
         ]
     )
     def test_vit_moe_token_choice(
-        self, network_name: str, num_routed_experts: int, moe_block_indices: tuple[int, int]
+        self,
+        network_name: str,
+        num_routed_experts: int,
+        moe_block_indices: tuple[int, int],
+        router_bias_update_rule: str,
     ) -> None:
         n = registry.net_factory(
             network_name,
@@ -2077,6 +2083,7 @@ class TestSpecialFunctions(unittest.TestCase):
                 "moe_expert_width": 4,
                 "moe_last_n_layers": 2,
                 "router_bias_update_speed": 0.1,
+                "router_bias_update_rule": router_bias_update_rule,
             },
             size=(32, 32),
         )
@@ -2090,6 +2097,7 @@ class TestSpecialFunctions(unittest.TestCase):
                 moe_ffn = n.encoder.block[block_idx].mlp
                 self.assertEqual(moe_ffn.num_routed_experts, num_routed_experts)
                 self.assertEqual(len(moe_ffn.special_token_experts), n.num_special_tokens)
+                self.assertEqual(moe_ffn.router.bias_update_rule, router_bias_update_rule)
                 moe_ffn.router.expert_bias.copy_(initial_expert_bias)
 
         n.train()
@@ -2117,8 +2125,13 @@ class TestSpecialFunctions(unittest.TestCase):
             self.assertTrue(torch.isfinite(router_grad).all().item())
 
         checkpointed.update_moe_expert_biases(moe_training_output["expert_loads"])
-        expert_load = expected_expert_loads[0]
-        update_direction = torch.sign(expert_load.float().mean() - expert_load)
+        expert_load = expected_expert_loads[0].float()
+        update_direction = expert_load.mean() - expert_load
+        if router_bias_update_rule == "sign":
+            update_direction = torch.sign(update_direction)
+        else:
+            update_direction = update_direction / expert_load.std(correction=0)
+
         expected_expert_bias = initial_expert_bias + update_direction * 0.1
         expected_expert_bias.sub_(expected_expert_bias.mean())
         for block_idx in moe_block_indices:

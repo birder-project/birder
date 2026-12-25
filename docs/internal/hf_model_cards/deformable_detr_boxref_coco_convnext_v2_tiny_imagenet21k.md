@@ -27,11 +27,11 @@ A Deformable DETR object detection model with box refinement and a ConvNeXt v2 T
     - ConvNeXt V2: Co-designing and Scaling ConvNets with Masked Autoencoders: <https://arxiv.org/abs/2301.00808>
 
 - **Metrics:**
-    - mAP @ 512x512px: 41.04
-    - mAP @ 640px (short side) BS=1 (w/o masking): 45.75
-    - mAP @ 640px (short side) BS=2 (w. masking): 45.77
-    - mAP @ 800px (short side) BS=1 (w/o masking): 46.68
-    - mAP @ 800px (short side) BS=2 (w. masking): 46.63
+    - mAP @ 512x512px: 41.61 (mAP @ 0.50 60.48, mAP @ 0.75 44.38)
+    - mAP @ 640px (short side) BS=1 (w/o masking): 46.36 (mAP @ 0.50 66.11, mAP @ 0.75 49.90)
+    - mAP @ 640px (short side) BS=2 (w. masking): 46.39 (mAP @ 0.50 66.15, mAP @ 0.75 49.95)
+    - mAP @ 800px (short side) BS=1 (w/o masking): 47.33 (mAP @ 0.50 67.39, mAP @ 0.75 51.13)
+    - mAP @ 800px (short side) BS=2 (w. masking): 47.29 (mAP @ 0.50 67.36, mAP @ 0.75 51.12)
 
 ## Model Usage
 

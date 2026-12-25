@@ -152,6 +152,7 @@ class EncoderBlock(nn.Module):
         norm_layer_eps: float = 1e-6,
         mlp_layer: Callable[..., nn.Module] = FFN,
         qkv_bias: bool = True,
+        proj_bias: bool = True,
         qk_norm: bool = False,
         attn_norm: bool = False,
     ) -> None:
@@ -164,6 +165,7 @@ class EncoderBlock(nn.Module):
             attn_drop=attention_dropout,
             proj_drop=projection_dropout,
             qkv_bias=qkv_bias,
+            proj_bias=proj_bias,
             qk_norm=qk_norm,
             attn_norm=attn_norm,
             norm_layer=norm_layer,
@@ -248,6 +250,7 @@ class Encoder(nn.Module):
         num_special_tokens: int = 0,
         pre_norm: bool = False,
         qkv_bias: bool = True,
+        proj_bias: bool = True,
         qk_norm: bool = False,
         attn_norm: bool = False,
         activation_layer: Callable[..., nn.Module] = nn.GELU,
@@ -267,6 +270,7 @@ class Encoder(nn.Module):
         moe_grouped_token_choice: bool = False,
         moe_top_k: int = 2,
         router_bias_update_speed: float = 0.001,
+        router_bias_update_rule: Literal["sign", "z_score"] = "sign",
         moe_expert_choice_capacity_factor: float = 2.0,
         moe_capacity_factor: float = 1.05,
         moe_eval_capacity_factor: float = 4.0,
@@ -323,6 +327,7 @@ class Encoder(nn.Module):
                 grouped_token_choice=moe_grouped_token_choice,
                 top_k=moe_top_k,
                 router_bias_update_speed=router_bias_update_speed,
+                router_bias_update_rule=router_bias_update_rule,
                 expert_choice_capacity_factor=moe_expert_choice_capacity_factor,
             )
         else:
@@ -362,6 +367,7 @@ class Encoder(nn.Module):
                     norm_layer_eps=norm_layer_eps,
                     mlp_layer=mlp_layer,
                     qkv_bias=qkv_bias,
+                    proj_bias=proj_bias,
                     qk_norm=qk_norm,
                     attn_norm=attn_norm,
                 )
@@ -628,6 +634,7 @@ class ViT_MoE(PreTrainEncoder, MaskedTokenOmissionMixin, MaskedTokenRetentionMix
         attn_pool_head: bool = self.config.get("attn_pool_head", False)
         attn_pool_type: str = self.config.get("attn_pool_type", "MultiHeadAttentionPool")
         attn_pool_num_heads: Optional[int] = self.config.get("attn_pool_num_heads", None)
+        attn_pool_mlp_dim: Optional[int] = self.config.get("attn_pool_mlp_dim", None)
         attn_pool_special_tokens: bool = self.config.get("attn_pool_special_tokens", False)
         attn_pool_norm_eps: float = self.config.get("attn_pool_norm_eps", 1e-5)
         attn_pool_act_layer_type: str = self.config.get("attn_pool_act_layer_type", "gelu")
@@ -662,6 +669,7 @@ class ViT_MoE(PreTrainEncoder, MaskedTokenOmissionMixin, MaskedTokenRetentionMix
         moe_grouped_token_choice: bool = self.config.get("moe_grouped_token_choice", False)
         moe_top_k: int = self.config.get("moe_top_k", 2)
         router_bias_update_speed: float = self.config.get("router_bias_update_speed", 0.001)
+        router_bias_update_rule: Literal["sign", "z_score"] = self.config.get("router_bias_update_rule", "sign")
         moe_expert_choice_capacity_factor: float = self.config.get("moe_expert_choice_capacity_factor", 2.0)
         moe_capacity_factor: float = self.config.get("moe_capacity_factor", 1.05)
         moe_eval_capacity_factor: float = self.config.get("moe_eval_capacity_factor", 4.0)
@@ -796,6 +804,7 @@ class ViT_MoE(PreTrainEncoder, MaskedTokenOmissionMixin, MaskedTokenRetentionMix
             moe_grouped_token_choice=moe_grouped_token_choice,
             moe_top_k=moe_top_k,
             router_bias_update_speed=router_bias_update_speed,
+            router_bias_update_rule=router_bias_update_rule,
             moe_expert_choice_capacity_factor=moe_expert_choice_capacity_factor,
             moe_capacity_factor=moe_capacity_factor,
             moe_eval_capacity_factor=moe_eval_capacity_factor,
@@ -831,10 +840,13 @@ class ViT_MoE(PreTrainEncoder, MaskedTokenOmissionMixin, MaskedTokenRetentionMix
             else:
                 raise ValueError(f"Unknown attn_pool_type '{attn_pool_type}'")
 
+            if attn_pool_mlp_dim is None:
+                attn_pool_mlp_dim = mlp_dim
+
             self.attn_pool = attn_pool(
                 hidden_dim,
                 attn_pool_num_heads,
-                mlp_dim,
+                attn_pool_mlp_dim,
                 qkv_bias=True,
                 norm_eps=attn_pool_norm_eps,
                 activation_layer=get_activation_module(attn_pool_act_layer_type),
@@ -1320,6 +1332,21 @@ registry.register_model_config(
     },
 )
 registry.register_model_config(
+    "vit_moe_m14_16e_2k_every2_ls_avg",
+    ViT_MoE,
+    config={
+        "patch_size": 14,
+        **MEDIUM,
+        "class_token": False,
+        "layer_scale_init_value": 1e-5,
+        "moe_ffn_type": "MoE_FFN",
+        "moe_expert_width": 1024,
+        "moe_num_routed_experts": 16,
+        "moe_top_k": 2,
+        "moe_every_n_layers": 2,
+    },
+)
+registry.register_model_config(
     "vit_moe_b16_32e1s_2k_every2_avg",
     ViT_MoE,
     config={
@@ -1575,6 +1602,19 @@ registry.register_model_config(
         **MEDIUM,
         "layer_scale_init_value": 1e-5,
         "moe_num_routed_experts": 16,
+        "moe_top_k": 2,
+        "moe_every_n_layers": 2,
+    },
+)
+registry.register_model_config(
+    "vit_vmoe_m14_8e_2k_every2_ls_avg",
+    ViT_MoE,
+    config={
+        "patch_size": 14,
+        **MEDIUM,
+        "class_token": False,
+        "layer_scale_init_value": 1e-5,
+        "moe_num_routed_experts": 8,
         "moe_top_k": 2,
         "moe_every_n_layers": 2,
     },

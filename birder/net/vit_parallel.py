@@ -42,7 +42,15 @@ logger = logging.getLogger(__name__)
 
 
 class Attention(nn.Module):
-    def __init__(self, dim: int, num_heads: int, attn_drop: float, proj_drop: float, qkv_bias: bool = True) -> None:
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        attn_drop: float,
+        proj_drop: float,
+        qkv_bias: bool = True,
+        proj_bias: bool = True,
+    ) -> None:
         super().__init__()
         assert dim % num_heads == 0, "dim should be divisible by num_heads"
 
@@ -53,7 +61,7 @@ class Attention(nn.Module):
 
         self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
         self.attn_drop = nn.Dropout(attn_drop)
-        self.proj = nn.Linear(dim, dim)
+        self.proj = nn.Linear(dim, dim, bias=proj_bias)
         self.proj_drop = nn.Dropout(proj_drop)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -90,6 +98,7 @@ class EncoderParallelBlock(nn.Module):
         norm_layer: Callable[..., nn.Module] = nn.LayerNorm,
         norm_layer_eps: float = 1e-6,
         qkv_bias: bool = True,
+        proj_bias: bool = True,
     ) -> None:
         super().__init__()
         if mlp_dim is None:
@@ -101,7 +110,14 @@ class EncoderParallelBlock(nn.Module):
             self.attn_blocks.append(
                 nn.Sequential(
                     norm_layer(hidden_dim, eps=norm_layer_eps),
-                    Attention(hidden_dim, num_heads, attn_drop=attention_dropout, proj_drop=dropout, qkv_bias=qkv_bias),
+                    Attention(
+                        hidden_dim,
+                        num_heads,
+                        attn_drop=attention_dropout,
+                        proj_drop=dropout,
+                        qkv_bias=qkv_bias,
+                        proj_bias=proj_bias,
+                    ),
                     (
                         LayerScale(hidden_dim, layer_scale_init_value)
                         if layer_scale_init_value is not None
@@ -156,6 +172,7 @@ class Encoder(nn.Module):
         attention_dropout: float,
         dpr: list[float],
         qkv_bias: bool = True,
+        proj_bias: bool = True,
         layer_scale_init_value: Optional[float] = None,
         norm_layer: Callable[..., nn.Module] = nn.LayerNorm,
         norm_layer_eps: float = 1e-6,
@@ -188,6 +205,7 @@ class Encoder(nn.Module):
                     norm_layer=norm_layer,
                     norm_layer_eps=norm_layer_eps,
                     qkv_bias=qkv_bias,
+                    proj_bias=proj_bias,
                 )
             )
 

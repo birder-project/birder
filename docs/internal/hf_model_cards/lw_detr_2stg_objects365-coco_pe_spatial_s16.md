@@ -29,10 +29,10 @@ Training used multi-resolution inputs sampled from 512px to 672px, followed by a
     - Perception Encoder: The best visual embeddings are not at the output of the network: <https://arxiv.org/abs/2504.13181>
 
 - **Metrics:**
-    - mAP @ 576x576px: 53.21 (mAP @ 0.50 72.43, mAP @ 0.75 57.74)
-    - mAP @ 608x608px: 53.96 (mAP @ 0.50 73.06, mAP @ 0.75 58.34)
-    - mAP @ 640x640px: 54.61 (mAP @ 0.50 73.54, mAP @ 0.75 59.00)
-    - mAP @ 672x672px: 54.73 (mAP @ 0.50 73.83, mAP @ 0.75 59.54)
+    - mAP @ 576x576px: 53.85 (mAP @ 0.50 73.37, mAP @ 0.75 58.19)
+    - mAP @ 608x608px: 54.59 (mAP @ 0.50 73.92, mAP @ 0.75 59.00)
+    - mAP @ 640x640px: 55.22 (mAP @ 0.50 74.39, mAP @ 0.75 59.72)
+    - mAP @ 672x672px: 55.34 (mAP @ 0.50 74.74, mAP @ 0.75 60.22)
 
 ## Model Usage
 

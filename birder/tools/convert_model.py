@@ -187,6 +187,7 @@ def pte_export(
     device: torch.device,
     model_path: str | Path,
     *,
+    dtype: torch.dtype,
     dynamic_batch: bool,
     dynamic_size: bool,
     trace_size: Optional[tuple[int, int]],
@@ -203,6 +204,7 @@ def pte_export(
         net,
         signature,
         device,
+        dtype=dtype,
         dynamic_batch=dynamic_batch,
         dynamic_size=dynamic_size,
         trace_size=trace_size,
@@ -534,8 +536,10 @@ def main(args: argparse.Namespace) -> None:
     args.trace_size = cli.parse_size(args.trace_size)
     args.max_size = cli.parse_size(args.max_size)
 
-    if args.export_dtype != "float32" and not any((args.pts, args.lite, args.pt2, args.st, args.onnx)):
-        raise cli.ValidationError("--export-dtype float16/bfloat16 supports --pts, --lite, --pt2, --st and --onnx")
+    if args.export_dtype != "float32" and not any((args.pts, args.lite, args.pt2, args.pte, args.st, args.onnx)):
+        raise cli.ValidationError(
+            "--export-dtype float16/bfloat16 supports --pts, --lite, --pt2, --pte, --st and --onnx"
+        )
 
     export_dtype: torch.dtype = getattr(torch, args.export_dtype)
 
@@ -811,6 +815,7 @@ def main(args: argparse.Namespace) -> None:
             rgb_stats,
             device,
             model_path,
+            dtype=export_dtype,
             dynamic_batch=args.dynamic_batch,
             dynamic_size=args.dynamic_size,
             trace_size=args.trace_size,

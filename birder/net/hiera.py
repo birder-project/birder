@@ -341,6 +341,8 @@ class Hiera(DetectorBackbone, PreTrainEncoder, MaskedTokenOmissionMixin):
         attn_pool_head: bool = self.config.get("attn_pool_head", False)
         attn_pool_type: str = self.config.get("attn_pool_type", "MultiHeadAttentionPool")
         attn_pool_num_heads: Optional[int] = self.config.get("attn_pool_num_heads", None)
+        attn_pool_mlp_dim: Optional[int] = self.config.get("attn_pool_mlp_dim", None)
+        attn_pool_norm_eps: float = self.config.get("attn_pool_norm_eps", 1e-5)
         attn_pool_act_layer_type: str = self.config.get("attn_pool_act_layer_type", "gelu")
         drop_path_rate: float = self.config["drop_path_rate"]
         drop_path_uniform: bool = self.config.get("drop_path_uniform", False)
@@ -442,11 +444,15 @@ class Hiera(DetectorBackbone, PreTrainEncoder, MaskedTokenOmissionMixin):
             else:
                 raise ValueError(f"Unknown attn_pool_type '{attn_pool_type}'")
 
+            if attn_pool_mlp_dim is None:
+                attn_pool_mlp_dim = int(mlp_ratio * embed_dim)
+
             attn_pool = attn_pool(
                 embed_dim,
                 attn_pool_num_heads,
-                int(mlp_ratio * embed_dim),
+                attn_pool_mlp_dim,
                 qkv_bias=True,
+                norm_eps=attn_pool_norm_eps,
                 activation_layer=get_activation_module(attn_pool_act_layer_type),
             )
 

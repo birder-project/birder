@@ -32,6 +32,7 @@ def evaluate_ami(
     umap_dim: int = 50,
     l2_normalize_features: bool = True,
     seed: Optional[int] = None,
+    compatibility_layout: Optional[bool] = None,
 ) -> float:
     """
     Evaluate embedding quality using UMAP + Agglomerative Clustering + AMI
@@ -49,8 +50,11 @@ def evaluate_ami(
     l2_normalize_features
         If True, applies row-wise L2 normalization before UMAP.
     seed
-        Random seed for UMAP reproducibility. When None, uses all available
-        cores (n_jobs=-1) but results are non-deterministic. When set, forces n_jobs=1.
+        Random seed for UMAP reproducibility. When None, results are non-deterministic.
+    compatibility_layout
+        Whether to use the umap-learn 0.5.x UMAP pipeline (spectral init, legacy optimizer).
+        False uses the 0.6 pipeline (recursive init, Adam optimizer).
+        When None, uses the legacy pipeline if no seed is set and the 0.6 pipeline otherwise.
 
     Returns
     -------
@@ -60,16 +64,28 @@ def evaluate_ami(
 
     assert _HAS_UMAP, "'pip install umap-learn' to use AMI evaluation"
 
+    if compatibility_layout is None:
+        compatibility_layout = seed is None
+
     if seed is None:
-        logger.warning("No seed set, UMAP results will be non-deterministic (using n_jobs=-1)")
-        n_jobs = -1
-    else:
+        logger.warning("No seed set, UMAP results will be non-deterministic")
+
+    if seed is not None and compatibility_layout is True:
         n_jobs = 1
+    else:
+        n_jobs = -1
 
     if l2_normalize_features is True:
         features = l2_normalize(features)
 
-    reducer = umap.UMAP(n_neighbors=15, n_components=umap_dim, min_dist=0.0, n_jobs=n_jobs, random_state=seed)
+    reducer = umap.UMAP(  # type: ignore[attr-defined]
+        n_neighbors=15,
+        n_components=umap_dim,
+        min_dist=0.0,
+        n_jobs=n_jobs,
+        random_state=seed,
+        compatibility_layout=compatibility_layout,
+    )
     features_reduced = reducer.fit_transform(features)
 
     clustering = AgglomerativeClustering(n_clusters=n_clusters, linkage="ward")

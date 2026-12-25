@@ -36,6 +36,23 @@ class TestLayers(unittest.TestCase):
         self.assertFalse(torch.isnan(out).any())
         self.assertEqual(out.size(), (2, 1, 32))
 
+        # Lightweight attention pooling with QK normalization
+        attention_pool = layers.MultiHeadAttentionPool(
+            32,
+            2,
+            None,
+            False,
+            qk_norm=True,
+            norm_layer=torch.nn.RMSNorm,
+            proj=False,
+        )
+        x = torch.rand(2, 8, 32)
+        mask = torch.ones(2, 1, 1, 8, dtype=torch.bool)
+        mask[:, :, :, 6:] = False
+        out = attention_pool(x, attn_mask=mask)
+        self.assertEqual(out.size(), (2, 1, 32))
+        torch.testing.assert_close(out, attention_pool(x[:, :6]))
+
     def test_ffn(self) -> None:
         swiglu_ffn = layers.FFN(8, 16)
         out = swiglu_ffn(torch.rand(2, 8))
@@ -428,6 +445,27 @@ class TestLayers(unittest.TestCase):
         expected_expert_bias.sub_(expected_expert_bias.mean())
         torch.testing.assert_close(router.expert_bias, expected_expert_bias)
         torch.testing.assert_close(router.expert_bias.mean(), torch.tensor(0.0), atol=1e-8, rtol=0)
+
+    def test_sigmoid_top_k_router_z_score_bias_update(self) -> None:
+        router = layers.SigmoidTopKRouter(2, 3, bias_update_speed=0.1, bias_update_rule="z_score")
+
+        # Test that the correction scales with the degree of imbalance
+        expert_load = torch.tensor([7, 2, 0])
+        router.update_expert_bias(expert_load)
+
+        load_error = expert_load.float().mean() - expert_load
+        expected_expert_bias = 0.1 * load_error / expert_load.float().std(correction=0)
+        torch.testing.assert_close(router.expert_bias, expected_expert_bias)
+        torch.testing.assert_close(router.expert_bias.mean(), torch.tensor(0.0), atol=1e-8, rtol=0)
+        torch.testing.assert_close(router.expert_bias.square().mean().sqrt(), torch.tensor(0.1))
+
+        # Test that balanced loads leave the bias unchanged instead of dividing by zero
+        router.update_expert_bias(torch.tensor([3, 3, 3]))
+        torch.testing.assert_close(router.expert_bias, expected_expert_bias)
+
+        # Test the bias update rule is validated
+        with self.assertRaises(ValueError):
+            layers.SigmoidTopKRouter(2, 3, bias_update_rule="unknown")  # type: ignore[arg-type]
 
     def test_gem(self) -> None:
         fixed_gem = layers.FixedGeMPool2d(3)

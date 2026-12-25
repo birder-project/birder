@@ -658,6 +658,12 @@ torchrun --nproc_per_node=2 -m birder.scripts.train_simclr --network convnext_v1
 
 ### SimDINO v2
 
+#### SimDINO v2: ViT MoE M/14 16E 2K Every2 LS AVG
+
+```sh
+torchrun --nproc_per_node=2 -m birder.scripts.train_simdino_v2 --network vit_moe_m14_16e_2k_every2_ls_avg --model-config moe_grouped_token_choice=True,drop_path_rate=0.2,drop_path_uniform=True,layer_scale_init_value=0.1,pos_embed_antialias=True --reduce-cov --image-embedding-norm --local-crop-size 98 --moe-training --batch-size 64 --opt adamw --opt-fused --clip-grad-norm 3 --grad-accum-steps 4 --lr 0.004 --lr-scale 1024 --lr-scale-type sqrt --wd 0.04 --wd-end 0.4 --norm-wd 0 --bias-weight-decay 0 --custom-layer-wd gamma=0 --backbone-layer-decay 0.9 --lr-scheduler-update step --lr-scheduler cosine --lr-cosine-min 1e-6 --epochs 100 --steps-per-epoch 2500 --warmup-epochs 10 --size 224 --use-grayscale --resize-min-scale 0.4 --rgb-mode imagenet --amp --amp-dtype bfloat16 --compile --no-broadcast-buffers --wds --wds-info ~/Datasets/imagenet-12k-wds/_info.json --wds-split train
+```
+
 #### SimDINO v2: ViT Reg4 B/16
 
 ```sh

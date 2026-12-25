@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.2 - 2026-12-25
+
+### Added
+
+- **MoE Bias Update Rule**: Token-choice `MoE_FFN` layers in ViT MoE and RoPE ViT MoE accept `router_bias_update_rule="z_score"`, which scales each expert-bias correction by its normalized load deviation.
+- **Benchmark Model Config**: The benchmark script accepts `--model-config` and records it in a new `model_config` column. `--append` refuses CSV files from earlier versions.
+
+### Fixed
+
+- **Hiera Attention Pooling Norm Epsilon**: Hiera now applies `attn_pool_norm_eps` to its attention pooling head. Previously the setting was ignored and the default `1e-5` was always used.
+- **NABirds Benchmark Class Names**: The NABirds benchmark no longer fails with Polars 2.x, and class names with spaces are now read in full.
+
 ## 0.9.1 - 2026-12-17
 
 ### Added

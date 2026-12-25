@@ -111,8 +111,13 @@ def _load_nabirds_metadata(dataset: NABirds) -> pl.DataFrame:
         pl.col("filepath").map_elements(lambda p: Path(p).stem, return_dtype=pl.Utf8).alias("id")
     )
     labels_df = pl.read_csv(dataset.labels_path, separator=" ", has_header=False, new_columns=["image_id", "class_id"])
-    classes_df = pl.read_csv(
-        dataset.classes_path, separator=" ", has_header=False, new_columns=["class_id", "class_name"]
+
+    # Class names contain spaces, so split each line on the first space only
+    with open(dataset.classes_path, encoding="utf-8") as handle:
+        class_rows = [line.rstrip("\n").split(" ", maxsplit=1) for line in handle if line.strip() != ""]
+
+    classes_df = pl.DataFrame(class_rows, schema=["class_id", "class_name"], orient="row").with_columns(
+        pl.col("class_id").cast(labels_df.schema["class_id"])
     )
     split_df = pl.read_csv(
         dataset.train_test_split_path, separator=" ", has_header=False, new_columns=["image_id", "is_train"]
