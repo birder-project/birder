@@ -225,7 +225,7 @@ class MultiScaleAttention(nn.Module):
         self.rel_pos_h = nn.Parameter(torch.zeros(rel_sp_dim_h, head_dim))
         self.rel_pos_w = nn.Parameter(torch.zeros(rel_sp_dim_w, head_dim))
 
-        # Weights initialization
+        # Weight initialization
         nn.init.trunc_normal_(self.rel_pos_h, std=0.02)
         nn.init.trunc_normal_(self.rel_pos_w, std=0.02)
 
@@ -518,7 +518,7 @@ class MViT_v2(DetectorBackbone, PreTrainEncoder, MaskedTokenRetentionMixin):
         self.stem_width = embed_dims[0]
         self.feature_dim = embed_dim
 
-        # Weights initialization
+        # Weight initialization
         if self.cls_token is not None:
             nn.init.trunc_normal_(self.cls_token, std=0.02)
 

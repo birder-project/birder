@@ -110,7 +110,7 @@ detection_features.keys()
 ```
 
 ```{python}
-fpn_output = net.backbone_with_fpn.fpn(detection_features)
+fpn_output = net.fpn(detection_features)
 fpn_output.keys()
 ```
 

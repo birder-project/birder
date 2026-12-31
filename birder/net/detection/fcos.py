@@ -23,9 +23,10 @@ from torchvision.ops.feature_pyramid_network import LastLevelP6P7
 
 from birder.model_registry import registry
 from birder.net.base import DetectorBackbone
+from birder.net.detection.base import FPN
 from birder.net.detection.base import AnchorGenerator
-from birder.net.detection.base import BackboneWithFPN
 from birder.net.detection.base import DetectionBaseNet
+from birder.net.detection.base import ImageList
 from birder.net.detection.base import clip_boxes_to_image
 from birder.net.detection.base import upcast_reduced_precision
 from birder.ops.soft_nms import SoftNMS
@@ -129,7 +130,7 @@ class FCOSClassificationHead(nn.Module):
             in_channels, num_anchors * num_classes, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1)
         )
 
-        # Weights initialization
+        # Weight initialization
         for layer in self.modules():
             if isinstance(layer, nn.Conv2d):
                 nn.init.normal_(layer.weight, std=0.01)
@@ -169,7 +170,7 @@ class FCOSRegressionHead(nn.Module):
         self.bbox_reg = nn.Conv2d(in_channels, num_anchors * 4, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
         self.bbox_ctrness = nn.Conv2d(in_channels, num_anchors * 1, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
 
-        # Weights initialization
+        # Weight initialization
         for layer in self.modules():
             if isinstance(layer, nn.Conv2d):
                 nn.init.normal_(layer.weight, std=0.01)
@@ -319,15 +320,11 @@ class FCOS(DetectionBaseNet):
         if soft_nms is True:
             self.soft_nms = SoftNMS()
 
+        # Skip stage1
         self.backbone.return_channels = self.backbone.return_channels[-3:]
         self.backbone.return_stages = self.backbone.return_stages[-3:]
-        self.backbone_with_fpn = BackboneWithFPN(
-            # Skip stage1
-            self.backbone,
-            fpn_width,
-            extra_blocks=LastLevelP6P7(fpn_width, fpn_width),
-            norm_layer=None,
-        )
+
+        self.fpn = FPN(self.backbone, fpn_width, extra_blocks=LastLevelP6P7(fpn_width, fpn_width), norm_layer=None)
 
         # Isotropic backbone stages share the stem stride, while P6 and P7 each downsample by two.
         # Otherwise, infer the pyramid schedule backwards from the final backbone stride.
@@ -340,7 +337,7 @@ class FCOS(DetectionBaseNet):
         ), f"num_anchors_per_location()[0] should be 1 instead of {self.anchor_generator.num_anchors_per_location()[0]}"
 
         self.head = FCOSHead(
-            self.backbone_with_fpn.out_channels,
+            self.fpn.out_channels,
             self.anchor_generator.num_anchors_per_location()[0],
             self.num_classes,
             num_convs=4,
@@ -355,7 +352,7 @@ class FCOS(DetectionBaseNet):
         self.num_classes = num_classes
 
         self.head.classification_head = FCOSClassificationHead(
-            self.backbone_with_fpn.out_channels,
+            self.fpn.out_channels,
             self.anchor_generator.num_anchors_per_location()[0],
             self.num_classes,
             self.head.num_convs,
@@ -507,24 +504,21 @@ class FCOS(DetectionBaseNet):
 
         return detections
 
-    def forward_net(self, x: torch.Tensor) -> tuple[list[torch.Tensor], dict[str, torch.Tensor]]:
-        features: dict[str, torch.Tensor] = self.backbone_with_fpn(x)
+    def forward_net(self, features: dict[str, torch.Tensor]) -> tuple[list[torch.Tensor], dict[str, torch.Tensor]]:
+        features = self.fpn(features)
         feature_list = list(features.values())
         head_outputs = self.head(feature_list)
 
         return (feature_list, head_outputs)
 
-    def forward(
+    def forward_from_features(
         self,
-        x: torch.Tensor,
+        features: dict[str, torch.Tensor],
+        images: ImageList,
         targets: Optional[list[dict[str, torch.Tensor]]] = None,
         masks: Optional[torch.Tensor] = None,
-        image_sizes: Optional[list[tuple[int, int]]] = None,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        self._input_check(targets)
-        images = self._to_img_list(x, image_sizes)
-
-        feature_list, head_outputs = self.forward_net(x)
+        feature_list, head_outputs = self.forward_net(features)
         anchors = self.anchor_generator(images, feature_list)
 
         # recover level sizes

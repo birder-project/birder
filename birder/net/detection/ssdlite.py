@@ -45,7 +45,7 @@ class SSDLiteClassificationHead(SSDScoringHead):
                 )
             )
 
-        # Weights initialization
+        # Weight initialization
         for layer in cls_logits.modules():
             if isinstance(layer, nn.Conv2d):
                 nn.init.xavier_uniform_(layer.weight)
@@ -74,7 +74,7 @@ class SSDLiteRegressionHead(SSDScoringHead):
                 )
             )
 
-        # Weights initialization
+        # Weight initialization
         for layer in bbox_reg.modules():
             if isinstance(layer, nn.Conv2d):
                 nn.init.xavier_uniform_(layer.weight)

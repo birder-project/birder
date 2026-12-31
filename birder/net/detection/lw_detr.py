@@ -33,6 +33,7 @@ from birder.layers import LayerNorm2d
 from birder.model_registry import registry
 from birder.net.base import DetectorBackbone
 from birder.net.detection.base import DetectionBaseNet
+from birder.net.detection.base import ImageList
 from birder.net.detection.base import aligned_box_iou
 from birder.net.detection.base import aligned_generalized_box_iou
 from birder.net.detection.base import upcast_reduced_precision
@@ -431,7 +432,7 @@ class LW_DETRDecoder(nn.Module):
         self.class_embed = nn.Linear(hidden_dim, num_classes)
         self.bbox_embed = MLP(hidden_dim, [hidden_dim, hidden_dim, 4], activation_layer=nn.ReLU)
 
-        # Weights initialization
+        # Weight initialization
         prior_prob = 0.01
         bias_value = -math.log((1 - prior_prob) / prior_prob)
         nn.init.xavier_uniform_(self.content_queries)
@@ -673,7 +674,7 @@ class LW_DETR(DetectionBaseNet):
                 [copy.deepcopy(self.decoder.bbox_embed) for _ in range(self.group_detr)]
             )
 
-            # Weights initialization
+            # Weight initialization
             for enc_output in self.enc_output:
                 nn.init.xavier_uniform_(enc_output.weight)
                 if enc_output.bias is not None:
@@ -1005,9 +1006,8 @@ class LW_DETR(DetectionBaseNet):
         return detections
 
     def forward_net(
-        self, x: torch.Tensor, masks: Optional[torch.Tensor]
+        self, features: dict[str, torch.Tensor], masks: Optional[torch.Tensor]
     ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
-        features: dict[str, torch.Tensor] = self.backbone.detection_features(x)
         feature_list = list(features.values())
 
         # Align multi-scale backbone features to a common resolution
@@ -1047,7 +1047,7 @@ class LW_DETR(DetectionBaseNet):
         if mask_list is not None:
             valid_ratios = torch.stack([self._get_valid_ratio(m) for m in mask_list], dim=1)
         else:
-            B = x.size(0)
+            B = proj_feats[0].size(0)
             num_levels = len(decoder_feats)
             valid_ratios = torch.ones((B, num_levels, 2), device=proj_feats[0].device, dtype=torch.float32)
 
@@ -1152,17 +1152,14 @@ class LW_DETR(DetectionBaseNet):
 
         return (enc_cls_logits, enc_box_output, out_bboxes, out_logits)
 
-    def forward(
+    def forward_from_features(
         self,
-        x: torch.Tensor,
+        features: dict[str, torch.Tensor],
+        images: ImageList,
         targets: Optional[list[dict[str, torch.Tensor]]] = None,
         masks: Optional[torch.Tensor] = None,
-        image_sizes: Optional[list[tuple[int, int]]] = None,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        self._input_check(targets)
-        image_sizes_tensor = self._to_img_list(x, image_sizes).image_sizes
-
-        enc_cls_logits, enc_box_output, out_bboxes, out_logits = self.forward_net(x, masks)
+        enc_cls_logits, enc_box_output, out_bboxes, out_logits = self.forward_net(features, masks)
 
         losses: dict[str, torch.Tensor] = {}
         detections: list[dict[str, torch.Tensor]] = []
@@ -1174,12 +1171,12 @@ class LW_DETR(DetectionBaseNet):
                 targets,
                 out_logits,
                 out_bboxes,
-                image_sizes_tensor,
+                images.image_sizes,
                 enc_cls_logits=enc_cls_logits,
                 enc_box_output=enc_box_output,
             )
         else:
-            detections = self.postprocess_detections(out_logits, out_bboxes, image_sizes_tensor)
+            detections = self.postprocess_detections(out_logits, out_bboxes, images.image_sizes)
 
         return (detections, losses)
 

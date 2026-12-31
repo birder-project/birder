@@ -68,7 +68,7 @@ class BottleneckBlock(nn.Module):
 
         self.act = nn.LeakyReLU()
 
-        # Weights initialization
+        # Weight initialization
         nn.init.zeros_(self.conv3[1].weight)  # BN
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -121,7 +121,7 @@ class DarkBlock(nn.Module):
         else:
             self.drop_block = nn.Identity()
 
-        # Weights initialization
+        # Weight initialization
         nn.init.zeros_(self.conv2[1].weight)  # BN
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

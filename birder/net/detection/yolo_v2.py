@@ -576,24 +576,20 @@ class YOLO_v2(DetectionBaseNet):
 
         return detections
 
-    def forward_net(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        features = self.backbone.detection_features(x)
+    def forward_net(self, features: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         neck_features = self.neck(features)
         predictions = self.head(neck_features)
 
         return (neck_features, predictions)
 
-    def forward(
+    def forward_from_features(
         self,
-        x: torch.Tensor,
+        features: dict[str, torch.Tensor],
+        images: ImageList,
         targets: Optional[list[dict[str, torch.Tensor]]] = None,
         masks: Optional[torch.Tensor] = None,
-        image_sizes: Optional[list[tuple[int, int]]] = None,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        self._input_check(targets)
-        images = self._to_img_list(x, image_sizes)
-
-        neck_features, predictions = self.forward_net(x)
+        neck_features, predictions = self.forward_net(features)
         anchors, grid, stride = self.anchor_generator(images, neck_features)
 
         losses: dict[str, torch.Tensor] = {}

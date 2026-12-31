@@ -155,7 +155,7 @@ class MMCR(SSLBaseNet):
         self.encoder = encoder
         self.momentum_encoder = momentum_encoder
 
-        # Weights initialization
+        # Weight initialization
         self.momentum_encoder.load_state_dict(self.encoder.state_dict())
 
     def forward(

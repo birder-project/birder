@@ -289,7 +289,7 @@ class RF_DETR(LW_DETR):
             [copy.deepcopy(self.decoder.bbox_embed) for _ in range(self.group_detr)]
         )
 
-        # Weights initialization
+        # Weight initialization
         for enc_output in self.enc_output:
             nn.init.xavier_uniform_(enc_output.weight)
             if enc_output.bias is not None:

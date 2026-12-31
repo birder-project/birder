@@ -26,6 +26,7 @@ from birder.model_registry import registry
 from birder.net.base import DetectorBackbone
 from birder.net.cspnext import CSPNeXtLayer
 from birder.net.detection.base import DetectionBaseNet
+from birder.net.detection.base import ImageList
 from birder.net.detection.base import aligned_generalized_box_iou
 from birder.net.detection.base import clip_boxes_to_image
 from birder.net.detection.base import upcast_reduced_precision
@@ -300,7 +301,7 @@ class RTMDetHead(nn.Module):
             [nn.Conv2d(channels, 4, kernel_size=(1, 1), stride=(1, 1), padding=(0, 0)) for _ in strides]
         )
 
-        # Weights initialization
+        # Weight initialization
         for module in self.modules():
             if isinstance(module, nn.Conv2d):
                 nn.init.normal_(module.weight, mean=0.0, std=0.01)
@@ -542,25 +543,23 @@ class RTMDet(DetectionBaseNet):
         return detections
 
     def forward_net(
-        self, x: torch.Tensor
+        self, features: dict[str, torch.Tensor]
     ) -> tuple[list[torch.Tensor], dict[str, list[torch.Tensor]], list[torch.Tensor]]:
-        backbone_features = self.backbone.detection_features(x)
-        features = self.neck(list(backbone_features.values()))
-        head_outputs = self.head(features)
-        priors = self._generate_priors(features)
+        feature_list = list(features.values())
+        neck_features = self.neck(feature_list)
+        head_outputs = self.head(neck_features)
+        priors = self._generate_priors(neck_features)
 
-        return (features, head_outputs, priors)
+        return (neck_features, head_outputs, priors)
 
-    def forward(
+    def forward_from_features(
         self,
-        x: torch.Tensor,
+        features: dict[str, torch.Tensor],
+        images: ImageList,
         targets: Optional[list[dict[str, torch.Tensor]]] = None,
         masks: Optional[torch.Tensor] = None,
-        image_sizes: Optional[list[tuple[int, int]]] = None,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        self._input_check(targets)
-        images = self._to_img_list(x, image_sizes)
-        _, head_outputs, priors = self.forward_net(x)
+        _, head_outputs, priors = self.forward_net(features)
 
         losses = {}
         detections: list[dict[str, torch.Tensor]] = []

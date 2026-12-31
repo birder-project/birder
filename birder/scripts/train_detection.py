@@ -2,7 +2,6 @@ import argparse
 import json
 import logging
 import math
-import os
 import sys
 import time
 import types
@@ -48,6 +47,7 @@ from birder.data.transforms.detection import training_preset
 from birder.model_registry import Task
 from birder.model_registry import registry
 from birder.net.base import DetectorBackbone
+from birder.net.base import get_moe_spec
 from birder.net.detection.base import get_detection_signature
 
 logger = logging.getLogger(__name__)
@@ -855,6 +855,20 @@ def train(args: argparse.Namespace) -> None:
             },
         )
 
+    moe_spec = None
+    moe_expert_load_accumulator: Optional[training_utils.MoEExpertLoadAccumulator] = None
+    if args.moe_training is True:
+        moe_model = training_utils.unwrap_compiled_module(net_without_ddp).backbone
+        moe_spec = get_moe_spec(moe_model)
+        if moe_spec is None:
+            raise cli.ValidationError("--moe-training requires a backbone with MoE support")
+
+        if moe_spec.requires_expert_bias_update is True:
+            moe_expert_load_accumulator = training_utils.MoEExpertLoadAccumulator()
+            moe_expert_bias_updater = moe_model.update_moe_expert_biases
+
+    return_moe_training_output = moe_spec is not None and moe_spec.requires_training_output is True
+
     #
     # Training loop
     #
@@ -934,7 +948,17 @@ def train(args: argparse.Namespace) -> None:
             # Forward and backward
             with sync_context():
                 with torch.amp.autocast(device.type, enabled=args.amp, dtype=amp_dtype):
-                    _detections, losses = net(inputs, targets, masks, image_sizes)
+                    if return_moe_training_output is True:
+                        _detections, losses, moe_training_output = net(
+                            inputs, targets, masks, image_sizes, return_moe_training_output=True
+                        )
+                        if moe_expert_load_accumulator is not None:
+                            moe_expert_load_accumulator.add(moe_training_output["expert_loads"])
+                        if moe_spec.has_auxiliary_loss is True:  # type: ignore[union-attr]
+                            losses["moe_auxiliary"] = moe_training_output["auxiliary_loss"]
+                    else:
+                        _detections, losses = net(inputs, targets, masks, image_sizes)
+
                     raw_loss = sum(v for v in losses.values())
 
                 loss = raw_loss / effective_accum_steps
@@ -956,6 +980,11 @@ def train(args: argparse.Namespace) -> None:
                         torch.nn.utils.clip_grad_norm_(net.parameters(), args.clip_grad_norm)
 
                     optimizer.step()
+
+                if moe_expert_load_accumulator is not None:
+                    moe_expert_load_accumulator.flush(
+                        moe_expert_bias_updater  # pylint: disable=possibly-used-before-assignment
+                    )
 
                 optimizer.zero_grad()
                 if step_update is True:
@@ -1297,6 +1326,12 @@ def get_args_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--binary-class-name", default="Object", type=str, help="single class name used with --binary-mode"
     )
+    parser.add_argument(
+        "--moe-training",
+        default=False,
+        action="store_true",
+        help="enable MoE training behavior, including auxiliary balancing losses and expert-bias updates",
+    )
     training_cli.add_freeze_args(parser, model=True, scope_name="backbone")
     training_cli.add_optimization_args(parser, default_batch_size=16)
     training_cli.add_lr_wd_args(parser, backbone_lr=True, backbone_layer_decay=True)
@@ -1306,12 +1341,7 @@ def get_args_parser() -> argparse.ArgumentParser:
     training_cli.add_batch_norm_args(parser, backbone_freeze=True)
     training_cli.add_detection_input_args(parser)
     training_cli.add_detection_data_aug_args(parser)
-    training_cli.add_dataloader_args(
-        parser,
-        no_img_loader=True,
-        default_num_workers=min(8, max(os.cpu_count() // 8, 2)),  # type: ignore[operator]
-        ra_sampler=True,
-    )
+    training_cli.add_dataloader_args(parser, no_img_loader=True, ra_sampler=True)
     training_cli.add_precision_args(parser, channels_last=True)
     training_cli.add_compile_args(parser, backbone=True)
     training_cli.add_checkpoint_args(parser, pretrained=True, load_ema=True)
@@ -1341,6 +1371,11 @@ def validate_args(args: argparse.Namespace) -> None:
         raise cli.ValidationError(
             f"--backbone {args.backbone} not supported, see list-models tool for available options"
         )
+    if args.moe_training is True:
+        if args.batch_size % 8 != 0:
+            raise cli.ValidationError("--moe-training requires local --batch-size to be divisible by 8")
+        if args.drop_last is False:
+            raise cli.ValidationError("--moe-training requires --drop-last")
 
     active_model_freeze: Optional[str] = None
     if args.freeze_body is True:

@@ -19,7 +19,7 @@ from torchvision.ops.feature_pyramid_network import LastLevelMaxPool
 from birder.layers import LayerNorm2d
 from birder.net.base import DetectorBackbone
 from birder.net.detection.base import AnchorGenerator
-from birder.net.detection.base import BackboneWithSimpleFPN
+from birder.net.detection.base import SimpleFPN
 from birder.net.detection.faster_rcnn import Faster_RCNN
 from birder.net.detection.faster_rcnn import FastRCNNConvFCHead
 from birder.net.detection.faster_rcnn import FastRCNNPredictor
@@ -66,19 +66,12 @@ class ViTDet(Faster_RCNN):
         canonical_scale = 224
 
         norm_layer = partial(LayerNorm2d, eps=1e-6)
-        self.backbone_with_fpn = BackboneWithSimpleFPN(
-            self.backbone,
-            fpn_width,
-            extra_blocks=LastLevelMaxPool(),
-            norm_layer=norm_layer,
-        )
+        self.fpn = SimpleFPN(self.backbone, fpn_width, extra_blocks=LastLevelMaxPool(), norm_layer=norm_layer)
 
         anchor_sizes = [[2 * self.backbone.max_stride * 2**level_idx] for level_idx in range(5)]
         aspect_ratios = [[0.5, 1.0, 2.0]] * len(anchor_sizes)
         rpn_anchor_generator = AnchorGenerator(anchor_sizes, aspect_ratios)
-        rpn_head = RPNHead(
-            self.backbone_with_fpn.out_channels, rpn_anchor_generator.num_anchors_per_location()[0], conv_depth=2
-        )
+        rpn_head = RPNHead(self.fpn.out_channels, rpn_anchor_generator.num_anchors_per_location()[0], conv_depth=2)
 
         rpn_pre_nms_top_n = {"training": rpn_pre_nms_top_n_train, "testing": rpn_pre_nms_top_n_test}
         rpn_post_nms_top_n = {"training": rpn_post_nms_top_n_train, "testing": rpn_post_nms_top_n_test}
@@ -103,7 +96,7 @@ class ViTDet(Faster_RCNN):
             canonical_scale=canonical_scale,
         )
         box_head = FastRCNNConvFCHead(
-            (self.backbone_with_fpn.out_channels, canonical_scale // 32, canonical_scale // 32),
+            (self.fpn.out_channels, canonical_scale // 32, canonical_scale // 32),
             [256, 256, 256, 256],
             [1024],
             norm_layer=norm_layer,

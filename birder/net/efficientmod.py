@@ -307,7 +307,7 @@ class EfficientMod(DetectorBackbone):
         self.stem_width = embed_dims[0]
         self.feature_dim = embed_dims[-1]
 
-        # Weights initialization
+        # Weight initialization
         for module in self.modules():
             if isinstance(module, (nn.Linear, nn.Conv2d)):
                 nn.init.trunc_normal_(module.weight, std=0.02)

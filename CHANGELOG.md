@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.3 - 2026-12-31
+
+### Added
+
+- **MoE Detector Backbones**: ViT MoE and RoPE ViT MoE now support `out_indices` for multi-stage detection features. `train_detection` accepts `--moe-training`.
+
+### Changed
+
+- **Automatic DataLoader Workers**: Training scripts now select `--num-workers` automatically based on CPU affinity and the local process count under torchrun, Slurm and Open MPI. Detection training uses the same default as other training scripts. Explicit values, including `0`, are unchanged.
+- **Detection Feature Pyramid Layout (Breaking)**: Replaced `BackboneWithFPN` and `BackboneWithSimpleFPN` with `FPN` and `SimpleFPN`. Renamed `backbone_with_fpn` to `fpn` in Faster R-CNN, RetinaNet, FCOS and ViTDet, changing `state_dict` keys and breaking compatibility with existing checkpoints.
+
+### Fixed
+
+- **Attention Pooling MLP**: Setting `attn_pool_mlp_dim=None` now disables the MLP in `MultiHeadAttentionPool` for ViT variants and Hiera. Omitting the setting still uses the default MLP dimension.
+
 ## 0.9.2 - 2026-12-25
 
 ### Added

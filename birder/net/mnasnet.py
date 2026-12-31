@@ -227,7 +227,7 @@ class MNASNet(DetectorBackbone):
         self.stem_width = depths[1]
         self.feature_dim = depths[7]
 
-        # Weights initialization
+        # Weight initialization
         for m in self.modules():
             if isinstance(m, nn.Conv2d):
                 nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")

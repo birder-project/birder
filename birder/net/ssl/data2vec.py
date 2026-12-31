@@ -54,7 +54,7 @@ class Data2Vec(SSLBaseNet):
 
         self.mask_token = nn.Parameter(torch.zeros(1, 1, 1, self.backbone.stem_width))
 
-        # Weights initialization
+        # Weight initialization
         self.ema_backbone.load_state_dict(self.backbone.state_dict())
 
         nn.init.trunc_normal_(self.head.weight, std=0.02)

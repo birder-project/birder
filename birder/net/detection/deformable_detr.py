@@ -33,6 +33,7 @@ from birder.common import training_utils
 from birder.model_registry import registry
 from birder.net.base import DetectorBackbone
 from birder.net.detection.base import DetectionBaseNet
+from birder.net.detection.base import ImageList
 from birder.net.detection.base import upcast_reduced_precision
 from birder.net.detection.detr import PositionEmbeddingSine
 from birder.net.detection.hungarian_matcher import HungarianMatcher
@@ -395,7 +396,7 @@ class DeformableTransformer(nn.Module):
         self.level_embed = nn.Parameter(torch.empty(num_feature_levels, d_model))
         self.reference_points = nn.Linear(d_model, 2)
 
-        # Weights initialization
+        # Weight initialization
         for p in self.parameters():
             if p.dim() > 1:
                 nn.init.xavier_uniform_(p)
@@ -563,7 +564,7 @@ class Deformable_DETR(DetectionBaseNet):
         if self.export_mode is False:
             self.forward = torch.compiler.disable(recursive=False)(self.forward)  # type: ignore[method-assign]
 
-        # Weights initialization
+        # Weight initialization
         prior_prob = 0.01
         bias_value = -math.log((1 - prior_prob) / prior_prob)
         for class_embed in self.class_embed:
@@ -739,8 +740,9 @@ class Deformable_DETR(DetectionBaseNet):
 
         return detections
 
-    def forward_net(self, x: torch.Tensor, masks: Optional[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-        features: dict[str, torch.Tensor] = self.backbone.detection_features(x)
+    def forward_net(
+        self, features: dict[str, torch.Tensor], masks: Optional[torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         feature_list = list(features.values())
         mask_list = []
         pos_list = []
@@ -750,7 +752,7 @@ class Deformable_DETR(DetectionBaseNet):
                 m = F.interpolate(masks[None].float(), size=mask_size, mode="nearest").to(torch.bool)[0]
             else:
                 B, _, H, W = feature_list[idx].size()
-                m = torch.zeros(B, H, W, dtype=torch.bool, device=x.device)
+                m = torch.zeros(B, H, W, dtype=torch.bool, device=feature_list[idx].device)
 
             feature_list[idx] = proj(feature_list[idx])
             mask_list.append(m)
@@ -785,17 +787,14 @@ class Deformable_DETR(DetectionBaseNet):
 
         return (outputs_class, outputs_coord)
 
-    def forward(
+    def forward_from_features(
         self,
-        x: torch.Tensor,
+        features: dict[str, torch.Tensor],
+        images: ImageList,
         targets: Optional[list[dict[str, torch.Tensor]]] = None,
         masks: Optional[torch.Tensor] = None,
-        image_sizes: Optional[list[tuple[int, int]]] = None,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        self._input_check(targets)
-        image_sizes_tensor = self._to_img_list(x, image_sizes).image_sizes
-
-        outputs_class, outputs_coord = self.forward_net(x, masks)
+        outputs_class, outputs_coord = self.forward_net(features, masks)
 
         losses = {}
         detections: list[dict[str, torch.Tensor]] = []
@@ -806,7 +805,7 @@ class Deformable_DETR(DetectionBaseNet):
             for idx, target in enumerate(targets):
                 boxes = target["boxes"]
                 boxes = box_ops.box_convert(boxes, in_fmt="xyxy", out_fmt="cxcywh")
-                scale = image_sizes_tensor[idx].flip(0).repeat(2).float()  # flip to [W, H], repeat to [W, H, W, H]
+                scale = images.image_sizes[idx].flip(0).repeat(2).float()  # flip to [W, H], repeat to [W, H, W, H]
                 boxes = boxes / scale
                 targets[idx]["boxes"] = boxes
                 targets[idx]["labels"] = target["labels"] - 1  # No background
@@ -814,7 +813,7 @@ class Deformable_DETR(DetectionBaseNet):
             losses = self.compute_loss(targets, outputs_class, outputs_coord)
 
         else:
-            detections = self.postprocess_detections(outputs_class[-1], outputs_coord[-1], image_sizes_tensor)
+            detections = self.postprocess_detections(outputs_class[-1], outputs_coord[-1], images.image_sizes)
 
         return (detections, losses)
 

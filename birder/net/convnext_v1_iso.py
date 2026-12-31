@@ -108,7 +108,7 @@ class ConvNeXt_v1_Isotropic(DetectorBackbone, PreTrainEncoder, MaskedTokenRetent
         self.feature_dim = dim
         self.decoder_block = partial(ConvNeXtBlock, stochastic_depth_prob=0)
 
-        # Weights initialization
+        # Weight initialization
         for m in self.modules():
             if isinstance(m, (nn.Conv2d, nn.Linear)):
                 nn.init.trunc_normal_(m.weight, std=0.02)

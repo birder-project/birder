@@ -1327,6 +1327,162 @@ class TestTrainingUtils(unittest.TestCase):
         (acc10,) = training_utils.topk_accuracy(y_true, y_pred, topk=(10,))
         self.assertAlmostEqual(acc10.item(), 1.0, places=6)
 
+    def test_get_available_cpu_count(self) -> None:
+        # Sanity check
+        cpu_count = training_utils.get_available_cpu_count()
+        self.assertIsInstance(cpu_count, int)
+        self.assertGreaterEqual(cpu_count, 1)
+
+    def test_parse_slurm_tasks_per_node(self) -> None:
+        self.assertEqual(training_utils._parse_slurm_tasks_per_node("8"), 8)
+        self.assertEqual(training_utils._parse_slurm_tasks_per_node("2(x3),1"), 2)
+
+        # Heterogeneous nodes, use the largest task count
+        self.assertEqual(training_utils._parse_slurm_tasks_per_node("1,4(x2)"), 4)
+
+    def test_get_cpu_budget_single_process(self) -> None:
+        self.assertEqual(training_utils.get_cpu_budget(32, distributed=False, env={}), 32)
+
+        # Restricted CPU affinity
+        self.assertEqual(training_utils.get_cpu_budget(4, distributed=False, env={}), 4)
+        self.assertEqual(training_utils.get_cpu_budget(1, distributed=False, env={}), 1)
+
+        # Rank variables with a world size of 1
+        env = {"RANK": "0", "WORLD_SIZE": "1", "LOCAL_RANK": "0"}
+        self.assertEqual(training_utils.get_cpu_budget(32, distributed=False, env=env), 32)
+
+    def test_get_cpu_budget_torchrun(self) -> None:
+        # Local processes share the available CPUs
+        env = {"RANK": "0", "WORLD_SIZE": "8", "LOCAL_WORLD_SIZE": "8"}
+        self.assertEqual(training_utils.get_cpu_budget(64, distributed=True, env=env), 8)
+        self.assertEqual(training_utils.get_cpu_budget(4, distributed=True, env=env), 1)
+
+        # Multi-node, only local processes count
+        env = {"RANK": "0", "WORLD_SIZE": "32", "LOCAL_WORLD_SIZE": "8"}
+        self.assertEqual(training_utils.get_cpu_budget(64, distributed=True, env=env), 8)
+
+        # Inside a Slurm task, limited by the step allocation
+        env = {
+            "RANK": "0",
+            "WORLD_SIZE": "16",
+            "LOCAL_WORLD_SIZE": "8",
+            "SLURM_PROCID": "0",
+            "SLURM_CPUS_PER_TASK": "64",
+            "SLURM_CPUS_ON_NODE": "64",
+        }
+        self.assertEqual(training_utils.get_cpu_budget(128, distributed=True, env=env), 8)
+
+        # Slurm allocation without enforced CPU affinity
+        env = {
+            "RANK": "0",
+            "WORLD_SIZE": "8",
+            "LOCAL_WORLD_SIZE": "8",
+            "SLURM_PROCID": "0",
+            "SLURM_CPUS_ON_NODE": "16",
+        }
+        self.assertEqual(training_utils.get_cpu_budget(64, distributed=True, env=env), 2)
+
+        # Directly in an sbatch script, Slurm tasks are not torchrun ranks (SLURM_CPUS_PER_TASK ignored)
+        env = {
+            "RANK": "0",
+            "WORLD_SIZE": "8",
+            "LOCAL_WORLD_SIZE": "8",
+            "SLURM_PROCID": "0",
+            "SLURM_CPUS_PER_TASK": "8",
+            "SLURM_CPUS_ON_NODE": "64",
+            "SLURM_TASKS_PER_NODE": "8",
+        }
+        self.assertEqual(training_utils.get_cpu_budget(64, distributed=True, env=env), 8)
+
+    def test_get_cpu_budget_slurm(self) -> None:
+        # Explicit per-task allocation
+        env = {"SLURM_PROCID": "0", "SLURM_CPUS_PER_TASK": "8", "SLURM_TASKS_PER_NODE": "8"}
+        self.assertEqual(training_utils.get_cpu_budget(8, distributed=True, env=env), 8)
+        self.assertEqual(training_utils.get_cpu_budget(64, distributed=True, env=env), 8)
+        self.assertEqual(training_utils.get_cpu_budget(4, distributed=True, env=env), 4)
+
+        # Tasks share the available CPUs
+        env = {"SLURM_PROCID": "0", "SLURM_TASKS_PER_NODE": "4(x2)"}
+        self.assertEqual(training_utils.get_cpu_budget(32, distributed=True, env=env), 8)
+
+        # Step task count takes precedence over the job task count
+        env = {"SLURM_PROCID": "0", "SLURM_TASKS_PER_NODE": "8(x2)", "SLURM_STEP_TASKS_PER_NODE": "4(x2)"}
+        self.assertEqual(training_utils.get_cpu_budget(32, distributed=True, env=env), 8)
+
+        # Step allocation without enforced CPU affinity
+        env = {"SLURM_PROCID": "0", "SLURM_CPUS_ON_NODE": "16", "SLURM_TASKS_PER_NODE": "4"}
+        self.assertEqual(training_utils.get_cpu_budget(64, distributed=True, env=env), 4)
+
+        # Rank variables exported by an srun wrapper script
+        env = {
+            "RANK": "0",
+            "WORLD_SIZE": "8",
+            "LOCAL_RANK": "0",
+            "SLURM_PROCID": "0",
+            "SLURM_CPUS_PER_TASK": "4",
+            "SLURM_CPUS_ON_NODE": "16",
+        }
+        self.assertEqual(training_utils.get_cpu_budget(64, distributed=True, env=env), 4)
+
+    def test_get_cpu_budget_open_mpi(self) -> None:
+        env = {"OMPI_COMM_WORLD_RANK": "0", "OMPI_COMM_WORLD_LOCAL_SIZE": "8"}
+        self.assertEqual(training_utils.get_cpu_budget(64, distributed=True, env=env), 8)
+
+        # Rank variables exported by an mpirun wrapper script
+        env = {
+            "RANK": "0",
+            "WORLD_SIZE": "8",
+            "LOCAL_RANK": "0",
+            "OMPI_COMM_WORLD_RANK": "0",
+            "OMPI_COMM_WORLD_LOCAL_SIZE": "8",
+        }
+        self.assertEqual(training_utils.get_cpu_budget(64, distributed=True, env=env), 8)
+
+    def test_get_cpu_budget_missing_metadata(self) -> None:
+        # Unknown local process count, assume one process per node (oversubscribes shared nodes)
+
+        # Distributed launch by CLI
+        self.assertEqual(training_utils.get_cpu_budget(64, distributed=True, env={}), 64)
+
+        # Exported rank variables only
+        env = {"RANK": "0", "WORLD_SIZE": "8", "LOCAL_RANK": "0"}
+        self.assertEqual(training_utils.get_cpu_budget(64, distributed=True, env=env), 64)
+
+        # Slurm without tasks per node
+        env = {"SLURM_PROCID": "0", "SLURM_NTASKS": "8", "SLURM_LOCALID": "0"}
+        self.assertEqual(training_utils.get_cpu_budget(64, distributed=True, env=env), 64)
+
+        # Open MPI without local size
+        env = {"OMPI_COMM_WORLD_RANK": "0", "OMPI_COMM_WORLD_SIZE": "8", "OMPI_COMM_WORLD_LOCAL_RANK": "0"}
+        self.assertEqual(training_utils.get_cpu_budget(64, distributed=True, env=env), 64)
+
+    def test_get_cpu_budget_limitations(self) -> None:
+        # Known limitations, set --num-workers explicitly
+
+        # Individually pinned processes are assumed to share the available CPUs (8 per process would be correct)
+        env = {"RANK": "0", "WORLD_SIZE": "8", "LOCAL_WORLD_SIZE": "8"}
+        self.assertEqual(training_utils.get_cpu_budget(8, distributed=True, env=env), 1)
+
+        env = {"OMPI_COMM_WORLD_RANK": "0", "OMPI_COMM_WORLD_LOCAL_SIZE": "8"}
+        self.assertEqual(training_utils.get_cpu_budget(8, distributed=True, env=env), 1)
+
+        # Multiple torchrun launchers per Slurm node without enforced CPU affinity,
+        # each divides the step allocation by its own ranks only (4 per process would be correct)
+        env = {
+            "RANK": "0",
+            "WORLD_SIZE": "4",
+            "LOCAL_WORLD_SIZE": "2",
+            "SLURM_PROCID": "0",
+            "SLURM_CPUS_PER_TASK": "8",
+            "SLURM_CPUS_ON_NODE": "16",
+        }
+        self.assertEqual(training_utils.get_cpu_budget(64, distributed=True, env=env), 8)
+
+        # Heterogeneous Slurm task counts, the largest applies to every node
+        # (32 on the node with 2 tasks would be correct)
+        env = {"SLURM_PROCID": "0", "SLURM_TASKS_PER_NODE": "8,2"}
+        self.assertEqual(training_utils.get_cpu_budget(64, distributed=True, env=env), 8)
+
     def test_get_grad_norm(self) -> None:
         model = torch.nn.Sequential(
             torch.nn.Linear(1, 2),

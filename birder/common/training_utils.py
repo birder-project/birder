@@ -14,6 +14,7 @@ from collections import deque
 from collections.abc import Callable
 from collections.abc import Generator
 from collections.abc import Iterator
+from collections.abc import Mapping
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
@@ -1411,6 +1412,93 @@ def topk_accuracy(y_true: torch.Tensor, y_pred: torch.Tensor, topk: Sequence[int
 
 
 ###############################################################################
+# CPU Resource Utilities
+###############################################################################
+
+
+def get_available_cpu_count() -> int:
+    if hasattr(os, "sched_getaffinity") is True:
+        return len(os.sched_getaffinity(0))
+
+    cpu_count_fn = getattr(os, "process_cpu_count", os.cpu_count)  # process_cpu_count is Python 3.13+
+    return cpu_count_fn() or 1
+
+
+def _parse_slurm_tasks_per_node(value: str) -> int:
+    """
+    Return the largest task count from Slurm's compressed tasks per node format, e.g. "2(x3),1" -> 2
+    """
+
+    return max(int(item.split("(")[0]) for item in value.split(","))
+
+
+def get_cpu_budget(available_cpus: int, distributed: bool, env: Optional[Mapping[str, str]] = None) -> int:
+    """
+    Estimate the number of CPUs available to a single training process
+
+    Processes on the same node are assumed to share the available CPUs.
+    For Slurm launches, an explicit per-task CPU allocation takes precedence over the task count.
+    The Slurm step allocation limits the available CPUs even when CPU affinity is not enforced.
+    CPU quotas (e.g. docker --cpus) are not considered, as they do not restrict CPU affinity.
+
+    torchrun is identified by RANK, WORLD_SIZE and LOCAL_WORLD_SIZE. Without LOCAL_WORLD_SIZE,
+    fall back to Slurm or Open MPI. If the local process count is unknown, assume one process per node.
+    """
+
+    if env is None:
+        env = os.environ
+
+    if "SLURM_CPUS_ON_NODE" in env:
+        available_cpus = min(available_cpus, int(env["SLURM_CPUS_ON_NODE"]))
+
+    num_local_processes: Optional[int] = None
+    if "RANK" in env and "WORLD_SIZE" in env and "LOCAL_WORLD_SIZE" in env:
+        # torch.distributed.run, torchrun
+        launcher = "torchrun"
+        num_local_processes = int(env["LOCAL_WORLD_SIZE"])
+    elif "SLURM_PROCID" in env:
+        # Slurm
+        if "SLURM_CPUS_PER_TASK" in env:
+            cpus_per_task = int(env["SLURM_CPUS_PER_TASK"])
+            logger.debug(f"CPU budget: Slurm allocation of {cpus_per_task} CPUs per task")
+            return max(1, min(available_cpus, cpus_per_task))
+
+        launcher = "Slurm"
+        if "SLURM_STEP_TASKS_PER_NODE" in env:
+            num_local_processes = _parse_slurm_tasks_per_node(env["SLURM_STEP_TASKS_PER_NODE"])
+        elif "SLURM_TASKS_PER_NODE" in env:
+            num_local_processes = _parse_slurm_tasks_per_node(env["SLURM_TASKS_PER_NODE"])
+    elif "OMPI_COMM_WORLD_RANK" in env:
+        # Open MPI
+        launcher = "Open MPI"
+        if "OMPI_COMM_WORLD_LOCAL_SIZE" in env:
+            num_local_processes = int(env["OMPI_COMM_WORLD_LOCAL_SIZE"])
+    elif distributed is True:
+        # Other, by CLI or exported rank variables
+        launcher = "unknown launcher"
+    else:
+        launcher = "single-process"
+        num_local_processes = 1
+
+    if num_local_processes is None:
+        logger.warning(
+            f"Local process count not available ({launcher}), assuming a single process per node for the CPU budget"
+        )
+        num_local_processes = 1
+
+    logger.debug(f"CPU budget: {launcher}, {available_cpus} CPUs shared by {num_local_processes} local processes")
+
+    return max(1, available_cpus // num_local_processes)
+
+
+def get_auto_num_workers(host_cpus: int, cpu_budget: int) -> int:
+    baseline = min(12, max(host_cpus // 4, 4))
+
+    # Reserve one CPU for the training process itself
+    return max(1, min(baseline, cpu_budget - 1))
+
+
+###############################################################################
 # Distributed Training Utilities
 ###############################################################################
 
@@ -1674,11 +1762,34 @@ def init_training(
 ) -> tuple[torch.device, int, bool]:
     device = torch.device(args.device)
 
+    available_cpus_before_init = get_available_cpu_count()
     init_distributed_mode(args, device)
+    available_cpus = get_available_cpu_count()
 
     log.info(f"Starting training, birder version: {birder_version}, pytorch version: {torch.__version__}")
 
     log_git_info()
+
+    if available_cpus < available_cpus_before_init:
+        log.warning(
+            f"CPU affinity decreased from {available_cpus_before_init} to {available_cpus} CPUs "
+            "during distributed initialization"
+        )
+
+    cpu_budget = get_cpu_budget(available_cpus, args.distributed)
+    if args.num_workers is None:
+        host_cpus = os.cpu_count() or 1
+        args.num_workers = get_auto_num_workers(host_cpus, cpu_budget)
+        worker_selection = "auto"
+    else:
+        worker_selection = "explicit"
+
+    log.info(
+        f"Using {args.num_workers} dataloader workers ({worker_selection}, {available_cpus} available CPUs, "
+        f"budget of {cpu_budget} per process)"
+    )
+    if args.num_workers > cpu_budget:
+        log.warning(f"--num-workers {args.num_workers} exceeds the estimated per-process CPU budget of {cpu_budget}")
 
     if device.type == "cuda":
         device_id = torch.cuda.current_device()

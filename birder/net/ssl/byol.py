@@ -91,7 +91,7 @@ class BYOL(SSLBaseNet):
         self.target_encoder = BYOLEncoder(target_encoder_backbone, projection_size, projection_hidden_size)
         self.online_predictor = MLP(projection_size, projection_hidden_size, projection_size)
 
-        # Weights initialization
+        # Weight initialization
         self.target_encoder.load_state_dict(self.online_encoder.state_dict())
 
     def forward(

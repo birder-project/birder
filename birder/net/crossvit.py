@@ -314,7 +314,7 @@ class CrossViT(BaseNet):
 
         self.feature_dim = sum(self.embed_dim)
 
-        # Weights initialization
+        # Weight initialization
         for pos_embed, cls_token in zip(self.pos_embed, self.cls_token):
             nn.init.trunc_normal_(pos_embed, std=0.02)
             nn.init.trunc_normal_(cls_token, std=0.02)

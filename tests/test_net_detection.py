@@ -361,6 +361,64 @@ class TestNetDetection(unittest.TestCase):
             with torch.no_grad():
                 torch.export.export(n, (torch.randn(1, DEFAULT_NUM_CHANNELS, *size),))
 
+    @parameterized.expand(  # type: ignore[untyped-decorator]
+        [
+            ("detr", "rope_vit_vmoe_vs32_8e_2k_last2s2"),
+            ("faster_rcnn", "vit_moe_t16_4e1s1p_2k_last1o1"),
+        ]
+    )
+    def test_net_detection_moe_training_output(self, network_name: str, encoder: str) -> None:
+        size = (256, 256)
+        backbone = registry.net_factory(encoder, 10, size=size)
+        n = registry.detection_net_factory(network_name, 10, backbone, size=size)
+        self.assertTrue(n.has_moe_backbone)
+
+        images, masks, image_sizes = batch_images(
+            [torch.rand((DEFAULT_NUM_CHANNELS, *size)), torch.rand((DEFAULT_NUM_CHANNELS, size[0] - 64, size[1] - 96))],
+            size_divisible=32,
+        )
+        targets = [
+            {
+                "boxes": torch.tensor([[10.1, 10.1, 30.2, 40.2]]),
+                "labels": torch.tensor([1]),
+            }
+            for _ in range(2)
+        ]
+
+        n.train()
+        torch.manual_seed(0)
+        with torch.no_grad():
+            _, expected_losses = n(images, copy.deepcopy(targets), masks, image_sizes)
+
+        torch.manual_seed(0)
+        out = n(images, copy.deepcopy(targets), masks, image_sizes, return_moe_training_output=True)
+        self.assertEqual(len(out), 3)
+
+        _, losses, moe_training_output = out
+        self.assertEqual(losses.keys(), expected_losses.keys())
+        for key, expected in expected_losses.items():
+            torch.testing.assert_close(losses[key], expected, rtol=0, atol=0)
+
+        self.assertEqual(
+            set(moe_training_output),
+            {"auxiliary_loss", "g_shard_loss", "importance_loss", "load_loss", "expert_loads"},
+        )
+        loss = sum(v for v in losses.values()) + moe_training_output["auxiliary_loss"]
+        self.assertEqual(loss.ndim, 0)
+        self.assertTrue(torch.isfinite(loss).all())
+        loss.backward()
+
+        n.eval()
+        with torch.inference_mode():
+            out = n(images, masks=masks, image_sizes=image_sizes)
+
+        self.assertEqual(len(out), 2)
+        detections, losses = out
+        self.assertEqual(len(losses), 0)
+        for detection in detections:
+            for key in ["boxes", "labels", "scores"]:
+                self.assertTrue(torch.isfinite(detection[key]).all())
+
     @parameterized.expand(DETECTION_DYNAMIC_SIZE_CASES)  # type: ignore[untyped-decorator]
     def test_detection_dynamic_size(
         self,

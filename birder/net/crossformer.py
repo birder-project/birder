@@ -391,7 +391,7 @@ class CrossFormer(DetectorBackbone, PreTrainEncoder, MaskedTokenRetentionMixin):
         self.stem_width = embed_dim
         self.feature_dim = last_features
 
-        # Weights initialization
+        # Weight initialization
         for m in self.modules():
             if isinstance(m, nn.Linear):
                 nn.init.trunc_normal_(m.weight, std=0.02)

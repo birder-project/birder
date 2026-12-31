@@ -1,6 +1,5 @@
 import argparse
 import logging
-import os
 import typing
 from typing import Literal
 from typing import Optional
@@ -548,7 +547,6 @@ def add_detection_data_aug_args(parser: argparse.ArgumentParser, default_level: 
 def add_dataloader_args(
     parser: argparse.ArgumentParser,
     no_img_loader: bool = False,
-    default_num_workers: Optional[int] = None,
     default_drop_last: bool = False,
     ra_sampler: bool = False,
 ) -> None:
@@ -562,16 +560,12 @@ def add_dataloader_args(
             help="backend to load and decode images",
         )
 
-    if default_num_workers is None:
-        default_num_workers = min(12, max(os.cpu_count() // 4, 4))  # type: ignore[operator]
-
     group.add_argument(
         "-j",
         "--num-workers",
         type=int,
-        default=default_num_workers,
         metavar="N",
-        help="number of preprocessing workers",
+        help="number of preprocessing workers (defaults to automatic selection based on available CPUs)",
     )
     group.add_argument(
         "--prefetch-factor", type=int, metavar="N", help="number of batches loaded in advance by each worker"

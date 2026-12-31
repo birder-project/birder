@@ -594,7 +594,7 @@ class ViT(DetectorBackbone, PreTrainEncoder, MaskedTokenOmissionMixin, MaskedTok
         attn_pool_head: bool = self.config.get("attn_pool_head", False)
         attn_pool_type: str = self.config.get("attn_pool_type", "MultiHeadAttentionPool")
         attn_pool_num_heads: Optional[int] = self.config.get("attn_pool_num_heads", None)
-        attn_pool_mlp_dim: Optional[int] = self.config.get("attn_pool_mlp_dim", None)
+        attn_pool_mlp_dim: Optional[int] = self.config.get("attn_pool_mlp_dim", mlp_dim)
         attn_pool_special_tokens: bool = self.config.get("attn_pool_special_tokens", False)
         attn_pool_norm_eps: float = self.config.get("attn_pool_norm_eps", 1e-5)
         attn_pool_act_layer_type: str = self.config.get("attn_pool_act_layer_type", "gelu")
@@ -760,9 +760,6 @@ class ViT(DetectorBackbone, PreTrainEncoder, MaskedTokenOmissionMixin, MaskedTok
                     attn_pool_num_heads = 1
             else:
                 raise ValueError(f"Unknown attn_pool_type '{attn_pool_type}'")
-
-            if attn_pool_mlp_dim is None:
-                attn_pool_mlp_dim = mlp_dim
 
             self.attn_pool = attn_pool(
                 hidden_dim,

@@ -125,7 +125,7 @@ class Data2Vec2(SSLBaseNet):
             self.size[1] // self.backbone.max_stride,
         )
 
-        # Weights initialization
+        # Weight initialization
         self.ema_backbone.load_state_dict(self.backbone.state_dict())
 
     def forward(  # type: ignore[override]  # pylint: disable=arguments-differ

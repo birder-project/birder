@@ -20,6 +20,7 @@ from typing import Literal
 from typing import Optional
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 from torch.utils.checkpoint import checkpoint_sequential
@@ -46,11 +47,13 @@ from birder.net._vit_configs import MEDIUM
 from birder.net._vit_configs import SMALL
 from birder.net._vit_configs import SO150
 from birder.net._vit_configs import TINY
+from birder.net.base import DetectorBackbone
 from birder.net.base import MaskedTokenOmissionMixin
 from birder.net.base import MaskedTokenRetentionMixin
 from birder.net.base import PreTrainEncoder
 from birder.net.base import TokenOmissionResultType
 from birder.net.base import TokenRetentionResultType
+from birder.net.base import normalize_out_indices
 from birder.net.base import stochastic_depth_rates
 from birder.net.vit import Attention
 from birder.net.vit import EncoderBlock as ViTEncoderBlock
@@ -134,6 +137,18 @@ def _unpack_moe_training_output(flat_output: tuple[torch.Tensor, ...] | list[tor
         "load_loss": load_loss,
         "expert_loads": expert_loads,
     }
+
+
+def _detection_token_mask(masks: torch.Tensor, patch_size: int, num_special_tokens: int) -> torch.Tensor:
+    # Detection masks mark padded pixels, while token masks mark tokens to route.
+    # A patch is valid if it contains at least one image pixel.
+    valid_patches = F.max_pool2d((~masks).unsqueeze(1).float(), kernel_size=patch_size, stride=patch_size)
+    token_mask = valid_patches.to(torch.bool).flatten(1)
+    if num_special_tokens > 0:
+        special_token_mask = token_mask.new_ones((token_mask.size(0), num_special_tokens))
+        token_mask = torch.concat([special_token_mask, token_mask], dim=1)
+
+    return token_mask
 
 
 class EncoderBlock(nn.Module):
@@ -591,7 +606,7 @@ class Encoder(nn.Module):
         self.is_causal = is_causal
 
 
-class ViT_MoE(PreTrainEncoder, MaskedTokenOmissionMixin, MaskedTokenRetentionMixin):
+class ViT_MoE(DetectorBackbone, PreTrainEncoder, MaskedTokenOmissionMixin, MaskedTokenRetentionMixin):
     scriptable = False
     block_group_regex = r"encoder\.block\.(\d+)"
 
@@ -634,7 +649,7 @@ class ViT_MoE(PreTrainEncoder, MaskedTokenOmissionMixin, MaskedTokenRetentionMix
         attn_pool_head: bool = self.config.get("attn_pool_head", False)
         attn_pool_type: str = self.config.get("attn_pool_type", "MultiHeadAttentionPool")
         attn_pool_num_heads: Optional[int] = self.config.get("attn_pool_num_heads", None)
-        attn_pool_mlp_dim: Optional[int] = self.config.get("attn_pool_mlp_dim", None)
+        attn_pool_mlp_dim: Optional[int] = self.config.get("attn_pool_mlp_dim", mlp_dim)
         attn_pool_special_tokens: bool = self.config.get("attn_pool_special_tokens", False)
         attn_pool_norm_eps: float = self.config.get("attn_pool_norm_eps", 1e-5)
         attn_pool_act_layer_type: str = self.config.get("attn_pool_act_layer_type", "gelu")
@@ -643,6 +658,7 @@ class ViT_MoE(PreTrainEncoder, MaskedTokenOmissionMixin, MaskedTokenRetentionMix
         mlp_layer_type: str = self.config.get("mlp_layer_type", "FFN")
         mlp_head = self.config.get("mlp_head", False)
         act_layer_type: Optional[str] = self.config.get("act_layer_type", None)  # Default according to mlp type
+        out_indices: Optional[list[int]] = self.config.get("out_indices", None)
         dropout: float = self.config.get("dropout", 0.0)
         attention_dropout: float = self.config.get("attention_dropout", 0.0)
         projection_dropout: float = self.config.get("projection_dropout", 0.0)
@@ -743,6 +759,7 @@ class ViT_MoE(PreTrainEncoder, MaskedTokenOmissionMixin, MaskedTokenRetentionMix
         self.num_reg_tokens = num_reg_tokens
         self.attn_pool_special_tokens = attn_pool_special_tokens
         self.mlp_head = mlp_head
+        self.out_indices = normalize_out_indices(out_indices, num_layers)
         dpr = stochastic_depth_rates(drop_path_rate, num_layers, constant=drop_path_uniform)
 
         self.patch_embed = PatchEmbed()
@@ -840,9 +857,6 @@ class ViT_MoE(PreTrainEncoder, MaskedTokenOmissionMixin, MaskedTokenRetentionMix
             else:
                 raise ValueError(f"Unknown attn_pool_type '{attn_pool_type}'")
 
-            if attn_pool_mlp_dim is None:
-                attn_pool_mlp_dim = mlp_dim
-
             self.attn_pool = attn_pool(
                 hidden_dim,
                 attn_pool_num_heads,
@@ -852,6 +866,9 @@ class ViT_MoE(PreTrainEncoder, MaskedTokenOmissionMixin, MaskedTokenRetentionMix
                 activation_layer=get_activation_module(attn_pool_act_layer_type),
             )
 
+        num_return_stages = len(self.out_indices) if self.out_indices is not None else 1
+        self.return_stages = [f"stage{stage_idx + 1}" for stage_idx in range(num_return_stages)]
+        self.return_channels = [hidden_dim] * num_return_stages
         self.embedding_size = hidden_dim
         self.classifier = self.create_classifier()
 
@@ -970,6 +987,12 @@ class ViT_MoE(PreTrainEncoder, MaskedTokenOmissionMixin, MaskedTokenRetentionMix
         self.embedding_norm = nn.Identity()
         self.attn_pool = None
 
+    def strip_for_detection_features(self) -> None:
+        super().strip_for_detection_features()
+        self.norm = nn.Identity()
+        self.embedding_norm = nn.Identity()
+        self.attn_pool = None
+
     def _pool(self, x: torch.Tensor) -> torch.Tensor:
         if self.attn_pool is not None:
             if self.attn_pool_special_tokens is False:
@@ -984,6 +1007,87 @@ class ViT_MoE(PreTrainEncoder, MaskedTokenOmissionMixin, MaskedTokenRetentionMix
 
         # Classifier "token" as used by standard language architectures
         return x[:, self.num_reg_tokens]
+
+    def detection_features(  # type: ignore[override]
+        self, x: torch.Tensor, masks: Optional[torch.Tensor] = None, *, return_moe_training_output: bool = False
+    ) -> dict[str, torch.Tensor] | tuple[dict[str, torch.Tensor], MoETrainingOutputType]:
+        H, W = x.shape[-2:]
+        x = self.conv_proj(x)
+        x = self.patch_embed(x)
+        pos_embedding = self._get_pos_embed(H, W)
+
+        if pos_embedding is not None and self.pos_embed_special_tokens is False:
+            x = x + pos_embedding
+
+        # Expand special tokens to batch size and prepend in order [REG..., CLS, PATCH...]
+        special_tokens: list[torch.Tensor] = []
+        if self.reg_tokens is not None:
+            special_tokens.append(self.reg_tokens.expand(x.size(0), -1, -1))
+        if self.class_token is not None:
+            special_tokens.append(self.class_token.expand(x.size(0), -1, -1))
+        if len(special_tokens) > 0:
+            x = torch.concat(special_tokens + [x], dim=1)
+
+        if pos_embedding is not None and self.pos_embed_special_tokens is True:
+            x = x + pos_embedding
+
+        token_mask: Optional[torch.Tensor] = None
+        if masks is not None:
+            token_mask = _detection_token_mask(masks, self.patch_size, self.num_special_tokens)
+
+        moe_training_output: Optional[MoETrainingOutputType] = None
+        if self.out_indices is None:
+            if return_moe_training_output is True:
+                x, moe_training_output = self.encoder(x, token_mask=token_mask, return_moe_training_output=True)
+            else:
+                x = self.encoder(x, token_mask=token_mask)
+
+            xs = [x]
+        else:
+            if return_moe_training_output is True:
+                xs, moe_training_output = self.encoder.forward_features(
+                    x, out_indices=self.out_indices, token_mask=token_mask, return_moe_training_output=True
+                )
+            else:
+                xs = self.encoder.forward_features(  # type: ignore[assignment]
+                    x, out_indices=self.out_indices, token_mask=token_mask
+                )
+
+        out: dict[str, torch.Tensor] = {}
+        for stage_name, stage_x in zip(self.return_stages, xs, strict=True):
+            stage_x = stage_x[:, self.num_special_tokens :]
+            stage_x = stage_x.permute(0, 2, 1)
+            B, C, _ = stage_x.size()
+            stage_x = stage_x.reshape(B, C, H // self.patch_size, W // self.patch_size)
+            out[stage_name] = stage_x
+
+        if moe_training_output is not None:
+            return (out, moe_training_output)
+
+        return out
+
+    def freeze_stages(self, up_to_stage: int) -> None:
+        for param in self.conv_proj.parameters():
+            param.requires_grad_(False)
+
+        if self.pos_embedding is not None:
+            self.pos_embedding.requires_grad_(False)
+
+        if up_to_stage <= 0:
+            return
+
+        for param in self.encoder.pre_block.parameters():
+            param.requires_grad_(False)
+
+        if self.out_indices is None:
+            stage_boundaries = [self.num_layers - 1]
+        else:
+            stage_boundaries = sorted(set(self.out_indices))
+
+        last_block = stage_boundaries[min(up_to_stage, len(stage_boundaries)) - 1]
+        for block in self.encoder.block[: last_block + 1]:
+            for param in block.parameters():
+                param.requires_grad_(False)
 
     def masked_encoding_omission(
         self,

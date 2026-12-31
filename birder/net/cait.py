@@ -246,7 +246,7 @@ class CaiT(PreTrainEncoder, MaskedTokenRetentionMixin):
         self.stem_width = embed_dim
         self.feature_dim = embed_dim
 
-        # Weights initialization
+        # Weight initialization
         for m in self.modules():
             if isinstance(m, nn.Linear):
                 nn.init.trunc_normal_(m.weight, std=0.02)

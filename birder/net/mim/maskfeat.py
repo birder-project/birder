@@ -137,7 +137,7 @@ class MaskFeat(MIMBaseNet):
             padding=(0, 0),
         )
 
-        # Weights initialization
+        # Weight initialization
         nn.init.trunc_normal_(self.mask_token, mean=0.0, std=0.02)
         nn.init.trunc_normal_(self.predictor.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.predictor.bias)

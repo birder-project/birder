@@ -105,7 +105,7 @@ class NormLinear(nn.Sequential):
 
         self.add_module("li", nn.Linear(in_dim, out_dim))
 
-        # Weights initialization
+        # Weight initialization
         nn.init.trunc_normal_(self.li.weight, std=0.02)
         nn.init.zeros_(self.li.bias)
 

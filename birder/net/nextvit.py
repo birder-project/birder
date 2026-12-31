@@ -352,7 +352,7 @@ class NextViT(DetectorBackbone, PreTrainEncoder, MaskedTokenRetentionMixin):
         self.stem_width = stem_chs[-1]
         self.feature_dim = output_channel
 
-        # Weights initialization
+        # Weight initialization
         for m in self.modules():
             if isinstance(m, (nn.BatchNorm2d, nn.GroupNorm, nn.LayerNorm, nn.BatchNorm1d)):
                 nn.init.ones_(m.weight)

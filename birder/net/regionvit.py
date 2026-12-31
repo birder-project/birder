@@ -459,7 +459,7 @@ class RegionViT(DetectorBackbone):
         self.stem_width = embed_dims[0]
         self.feature_dim = embed_dims[-1]
 
-        # Weights initialization
+        # Weight initialization
         for m in self.modules():
             if isinstance(m, nn.Linear):
                 nn.init.trunc_normal_(m.weight, std=0.02)

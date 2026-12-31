@@ -21,6 +21,7 @@ from birder.net.base import MaskedTokenOmissionMixin
 from birder.net.base import MaskedTokenRetentionMixin
 from birder.net.flexivit import interpolate_proj
 from birder.net.vit_moe import Encoder as ViTMoEEncoder
+from birder.net.vit_moe import _detection_token_mask
 
 logging.disable(logging.CRITICAL)
 
@@ -343,6 +344,9 @@ DETECTION_BACKBONE_CASES = [
     ("rope_vit_reg8_so150m_p14_swiglu_rms_avg"),
     ("rope_vit_s16_soft_moe_32e_4s_avg"),
     ("rope_vit5_reg4_s16"),
+    ("rope_vit_moe_t16_4e1s_2k_last1_avg"),
+    ("rope_vit_vmoe_vs32_8e_2k_last2s2"),
+    ("rope_vit_vmoe_reg1_vs32_8e_2k_last2s2"),
     ("shufflenet_v1_8"),
     ("shufflenet_v2_0_5"),
     ("shvit_s1"),
@@ -368,6 +372,9 @@ DETECTION_BACKBONE_CASES = [
     ("vit_so150m_p14_ap"),
     ("vit_reg8_so150m_p14_swiglu_avg"),
     ("vit_s16_soft_moe_32e_4s_avg"),
+    ("vit_moe_t16_4e1s1p_2k_last1o1"),
+    ("vit_vmoe_vs32_8e_2k_last2s2"),
+    ("vit_vmoe_reg1_vs32_8e_2k_last2s2"),
     ("vit_parallel_s16_18x2_ls"),
     ("vit_det_b16"),
     ("vit_sam_b16"),
@@ -2233,6 +2240,66 @@ class TestSpecialFunctions(unittest.TestCase):
         router_grad = checkpointed.block[1].mlp.router.gate.weight.grad
         self.assertIsNotNone(router_grad)
         self.assertTrue(torch.isfinite(router_grad).all().item())
+
+    def test_vit_moe_detection_token_mask(self) -> None:
+        # The last patch row (42-55) still contains image pixels after padding 45 rows to 64
+        masks = torch.ones((2, 64, 64), dtype=torch.bool)
+        masks[0, :45, :] = False
+        masks[1, :28, :30] = False
+        token_mask = _detection_token_mask(masks, 14, 0)
+        self.assertEqual(token_mask.shape, (2, 16))
+        self.assertEqual(token_mask[0].sum().item(), 16)
+        self.assertEqual(token_mask[1].reshape(4, 4).tolist(), [[True, True, True, False]] * 2 + [[False] * 4] * 2)
+
+        # Special tokens are always valid
+        token_mask = _detection_token_mask(masks, 14, 2)
+        self.assertEqual(token_mask.shape, (2, 18))
+        self.assertTrue(token_mask[:, :2].all())
+
+    @parameterized.expand(  # type: ignore[untyped-decorator]
+        [
+            ("vit_moe_t16_4e1s1p_2k_last1o1"),
+            ("rope_vit_moe_t16_4e1s_2k_last1_avg"),
+        ]
+    )
+    def test_vit_moe_detection_features(self, network_name: str) -> None:
+        size = (64, 96)
+        n = registry.net_factory(network_name, 0, config={"out_indices": [5, 11]}, size=size)
+        assert n.config is not None
+        n.strip_for_detection_features()
+        n.train()
+
+        inputs = torch.rand((2, DEFAULT_NUM_CHANNELS, *size))
+        torch.manual_seed(0)
+        with torch.no_grad():
+            expected_features = n.detection_features(inputs)
+
+        torch.manual_seed(0)
+        features, moe_training_output = n.detection_features(inputs, return_moe_training_output=True)
+        self.assertEqual(list(features.keys()), n.return_stages)
+        for stage_name in n.return_stages:
+            torch.testing.assert_close(features[stage_name], expected_features[stage_name], rtol=0, atol=0)
+
+        # Padded patches must not be routed to experts
+        masks = torch.zeros((2, *size), dtype=torch.bool)
+        masks[1, 48:, :] = True
+        masks[1, :, 64:] = True
+        num_padded_patches = (4 * 6) - (3 * 4)
+        torch.manual_seed(0)
+        _, masked_moe_training_output = n.detection_features(inputs, masks, return_moe_training_output=True)
+        expected_expert_loads = (
+            moe_training_output["expert_loads"].sum(dim=1) - num_padded_patches * n.config["moe_top_k"]
+        )
+        torch.testing.assert_close(masked_moe_training_output["expert_loads"].sum(dim=1), expected_expert_loads)
+
+        n.eval()
+        with torch.inference_mode():
+            out = n.detection_features(inputs, masks)
+
+        self.assertIsInstance(out, dict)
+        for i, stage_name in enumerate(n.return_stages):
+            self.assertEqual(out[stage_name].shape, (2, n.return_channels[i], 4, 6))
+            self.assertTrue(torch.isfinite(out[stage_name]).all())
 
     def test_rope_vit_encoder_out_indices(self) -> None:
         n = registry.net_factory("rope_vit_s16_avg", 10, size=(128, 128))

@@ -21,6 +21,7 @@ from birder.model_registry import registry
 from birder.net.base import DetectorBackbone
 from birder.net.detection._yolo_anchors import resolve_anchor_groups
 from birder.net.detection.base import DetectionBaseNet
+from birder.net.detection.base import ImageList
 from birder.net.detection.base import clip_boxes_to_image
 from birder.net.detection.base import upcast_reduced_precision
 from birder.net.detection.yolo_v3 import YOLOAnchorGenerator
@@ -862,25 +863,21 @@ class YOLO_v4(DetectionBaseNet):
 
         return detections
 
-    def forward_net(self, x: torch.Tensor) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-        features = self.backbone.detection_features(x)
+    def forward_net(self, features: dict[str, torch.Tensor]) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         feature_list = list(features.values())
         neck_features = self.neck(feature_list)
         predictions = self.head(neck_features)
 
         return (neck_features, predictions)
 
-    def forward(
+    def forward_from_features(
         self,
-        x: torch.Tensor,
+        features: dict[str, torch.Tensor],
+        images: ImageList,
         targets: Optional[list[dict[str, torch.Tensor]]] = None,
         masks: Optional[torch.Tensor] = None,
-        image_sizes: Optional[list[tuple[int, int]]] = None,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        self._input_check(targets)
-        images = self._to_img_list(x, image_sizes)
-
-        neck_features, predictions = self.forward_net(x)
+        neck_features, predictions = self.forward_net(features)
         anchors, grids, strides = self.anchor_generator(images, neck_features)
 
         losses: dict[str, torch.Tensor] = {}

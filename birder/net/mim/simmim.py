@@ -84,7 +84,7 @@ class SimMIM(MIMBaseNet):
 
         self.mask_token = nn.Parameter(torch.zeros(1, 1, 1, self.encoder.stem_width))
 
-        # Weights initialization
+        # Weight initialization
         nn.init.trunc_normal_(self.mask_token, mean=0.0, std=0.02)
 
     def patchify(self, imgs: torch.Tensor) -> torch.Tensor:

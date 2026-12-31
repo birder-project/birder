@@ -21,8 +21,8 @@ from torchvision.ops import boxes as box_ops
 from torchvision.ops.feature_pyramid_network import LastLevelMaxPool
 
 from birder.net.base import DetectorBackbone
+from birder.net.detection.base import FPN
 from birder.net.detection.base import AnchorGenerator
-from birder.net.detection.base import BackboneWithFPN
 from birder.net.detection.base import BoxCoder
 from birder.net.detection.base import DetectionBaseNet
 from birder.net.detection.base import ImageList
@@ -116,7 +116,7 @@ class RPNHead(nn.Module):
         self.cls_logits = nn.Conv2d(in_channels, num_anchors, kernel_size=(1, 1), stride=(1, 1), padding=(0, 0))
         self.bbox_pred = nn.Conv2d(in_channels, num_anchors * 4, kernel_size=(1, 1), stride=(1, 1), padding=(0, 0))
 
-        # Weights initialization
+        # Weight initialization
         for layer in self.modules():
             if isinstance(layer, nn.Conv2d):
                 nn.init.normal_(layer.weight, std=0.01)
@@ -461,7 +461,7 @@ class FastRCNNConvFCHead(nn.Sequential):
 
         super().__init__(*blocks)
 
-        # Weights initialization
+        # Weight initialization
         for layer in self.modules():
             if isinstance(layer, nn.Conv2d):
                 nn.init.kaiming_normal_(layer.weight, mode="fan_out", nonlinearity="relu")
@@ -832,7 +832,7 @@ class Faster_RCNN(DetectionBaseNet):
         box_detections_per_img = 100
         canonical_scale = 224
 
-        self.backbone_with_fpn = BackboneWithFPN(self.backbone, fpn_width, extra_blocks=LastLevelMaxPool())
+        self.fpn = FPN(self.backbone, fpn_width, extra_blocks=LastLevelMaxPool())
 
         num_backbone_stages = len(self.backbone.return_stages)
         stem_stride = getattr(self.backbone, "stem_stride", None)
@@ -845,9 +845,7 @@ class Faster_RCNN(DetectionBaseNet):
 
         aspect_ratios = [[0.5, 1.0, 2.0]] * len(anchor_sizes)
         rpn_anchor_generator = AnchorGenerator(anchor_sizes, aspect_ratios)
-        rpn_head = RPNHead(
-            self.backbone_with_fpn.out_channels, rpn_anchor_generator.num_anchors_per_location()[0], conv_depth=2
-        )
+        rpn_head = RPNHead(self.fpn.out_channels, rpn_anchor_generator.num_anchors_per_location()[0], conv_depth=2)
 
         rpn_pre_nms_top_n = {"training": rpn_pre_nms_top_n_train, "testing": rpn_pre_nms_top_n_test}
         rpn_post_nms_top_n = {"training": rpn_post_nms_top_n_train, "testing": rpn_post_nms_top_n_test}
@@ -872,7 +870,7 @@ class Faster_RCNN(DetectionBaseNet):
             canonical_scale=canonical_scale,
         )
         box_head = FastRCNNConvFCHead(
-            (self.backbone_with_fpn.out_channels, canonical_scale // 32, canonical_scale // 32),
+            (self.fpn.out_channels, canonical_scale // 32, canonical_scale // 32),
             [256, 256, 256, 256],
             [1024],
             norm_layer=nn.BatchNorm2d,
@@ -909,17 +907,14 @@ class Faster_RCNN(DetectionBaseNet):
             for param in self.roi_heads.box_predictor.parameters():
                 param.requires_grad_(True)
 
-    def forward(
+    def forward_from_features(
         self,
-        x: torch.Tensor,
+        features: dict[str, torch.Tensor],
+        images: ImageList,
         targets: Optional[list[dict[str, torch.Tensor]]] = None,
         masks: Optional[torch.Tensor] = None,
-        image_sizes: Optional[list[tuple[int, int]]] = None,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        self._input_check(targets)
-        images = self._to_img_list(x, image_sizes)
-
-        features = self.backbone_with_fpn(x)
+        features = self.fpn(features)
         proposals, proposal_losses = self.rpn(images, features, targets)
         detections, detector_losses = self.roi_heads(features, proposals, images.image_sizes, targets)
 

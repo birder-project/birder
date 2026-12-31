@@ -6,7 +6,7 @@ jupyter:
       extension: .Rmd
       format_name: rmarkdown
       format_version: '1.2'
-      jupytext_version: 1.19.5
+      jupytext_version: 1.19.8
   kernelspec:
     display_name: birder
     language: python
@@ -73,7 +73,8 @@ MODEL_LABELS = {
     # "vit_reg4_so150m_p14_ls_dino-v2-bio": "BIO-DINO",
     # "vit_reg1_s14_ls_dino-v2-dist-bio": "BIO-DINO-DIST",
     # "rope_deit3_m14_dino-v2-dist-bio": "BIO-DINO-DIST-M14",
-    "rope_vit_reg8_b14_nps_avg_capi-dino-bio": "BIO-CAPI-DINO",
+    # "rope_vit_reg8_b14_nps_avg_capi-dino-bio": "BIO-CAPI-DINO",
+    "rope_cs_vit_moe_reg1_b16_d14_16e1s_2k_last10_nape_ls_ap_dino-v2": "MoE",
     # References
     "convnext_v1_large_fb-imagenet22k": "ConvNeXt Large",
     "rope_cs_vit_reg4_b16_nape_ls_c1_dino-v3-lvd1689m": "DINOv3 B16",

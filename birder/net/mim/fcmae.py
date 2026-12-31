@@ -66,7 +66,7 @@ class FCMAE(MIMBaseNet):
             padding=(0, 0),
         )
 
-        # Weights initialization
+        # Weight initialization
         nn.init.trunc_normal_(self.proj.weight, std=0.02)
         nn.init.zeros_(self.proj.bias)
 

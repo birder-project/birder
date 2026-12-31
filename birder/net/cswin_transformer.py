@@ -362,7 +362,7 @@ class CSWin_Transformer(DetectorBackbone):
         self.stem_width = embed_dim
         self.feature_dim = curr_dim
 
-        # Weights initialization
+        # Weight initialization
         for m in self.modules():
             if isinstance(m, nn.Linear):
                 nn.init.trunc_normal_(m.weight, std=0.02)

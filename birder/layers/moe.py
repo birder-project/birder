@@ -471,7 +471,7 @@ class SigmoidTopKRouter(nn.Module):
         bias_update_rule: Literal["sign", "z_score"] = "sign",
     ) -> None:
         super().__init__()
-        assert top_k >= 2, "top_k must be at least 2"
+        assert top_k >= 1, "top_k must be at least 1"  # Training requires top_k >= 2
         if bias_update_rule not in ("sign", "z_score"):
             raise ValueError(f"Unknown bias_update_rule '{bias_update_rule}'")
 
@@ -548,6 +548,8 @@ class ExpertChoiceRouter(nn.Module):
         token_indices = selection_scores.topk(capacity, dim=-1).indices
         expert_weights = expert_scores.gather(-1, token_indices)
         if token_mask is not None:
+            # valid_capacity = torch.ceil(token_mask.sum(dim=-1) * self.capacity_factor / self.num_experts)
+            # capacity_mask = torch.arange(capacity, device=x.device) < valid_capacity[..., None, None]
             selected_token_mask = token_mask.unsqueeze(-2).expand_as(expert_scores).gather(-1, token_indices)
             expert_weights = expert_weights.masked_fill(~selected_token_mask, 0.0)
 

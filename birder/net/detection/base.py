@@ -14,10 +14,12 @@ from torchvision.ops import FeaturePyramidNetwork
 from torchvision.ops import boxes as box_ops
 from torchvision.ops.feature_pyramid_network import ExtraFPNBlock
 
+from birder.layers.moe import MoETrainingOutputType
 from birder.model_registry import Task
 from birder.model_registry import registry
 from birder.net.base import DataShapeType
 from birder.net.base import DetectorBackbone
+from birder.net.base import get_moe_spec
 
 DetectorResultType = TypedDict(
     "DetectorResultType", {"boxes": torch.Tensor, "labels": torch.Tensor, "scores": torch.Tensor}
@@ -72,6 +74,7 @@ class DetectionBaseNet(nn.Module):
         self.num_classes = num_classes + 1  # Background always at index 0
         self.backbone = backbone
         self.backbone.strip_for_detection_features()
+        self.has_moe_backbone = get_moe_spec(self.backbone) is not None
         if hasattr(self, "config") is False:  # Avoid overriding registered configs
             self.config = config
         else:
@@ -158,15 +161,46 @@ class DetectionBaseNet(nn.Module):
 
         return ImageList(x, image_sizes_tensor)
 
+    def forward_from_features(
+        self,
+        features: dict[str, torch.Tensor],
+        images: "ImageList",
+        targets: Optional[list[dict[str, torch.Tensor]]] = None,
+        masks: Optional[torch.Tensor] = None,
+    ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
+        # TypedDict not supported for TorchScript - avoid returning DetectorResultType
+        raise NotImplementedError
+
     def forward(
         self,
         x: torch.Tensor,
         targets: Optional[list[dict[str, torch.Tensor]]] = None,
         masks: Optional[torch.Tensor] = None,
         image_sizes: Optional[list[tuple[int, int]]] = None,
-    ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        # TypedDict not supported for TorchScript - avoid returning DetectorResultType
-        raise NotImplementedError
+        return_moe_training_output: bool = False,
+    ) -> (
+        tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]
+        | tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor], MoETrainingOutputType]
+    ):
+        self._input_check(targets)
+        images = self._to_img_list(x, image_sizes)
+
+        # MoE backbones use the padding masks for expert routing and are not scriptable
+        if self.has_moe_backbone is True and not torch.jit.is_scripting():
+            if return_moe_training_output is True:
+                moe_features, moe_training_output = self.backbone.detection_features(  # type: ignore[call-arg]
+                    x, masks, return_moe_training_output=True
+                )
+                detections, losses = self.forward_from_features(
+                    moe_features, images, targets, masks  # type: ignore[arg-type]
+                )
+                return (detections, losses, moe_training_output)  # type: ignore[return-value]
+
+            features = self.backbone.detection_features(x, masks)  # type: ignore[call-arg]
+        else:
+            features = self.backbone.detection_features(x)
+
+        return self.forward_from_features(features, images, targets, masks)
 
 
 class ImageList:
@@ -204,11 +238,11 @@ def clip_boxes_to_image(boxes: torch.Tensor, image_size: torch.Tensor) -> torch.
 
 
 ###############################################################################
-# Backbone Classes
+# Feature Pyramid Networks
 ###############################################################################
 
 
-class BackboneWithFPN(nn.Module):
+class FPN(FeaturePyramidNetwork):
     def __init__(
         self,
         backbone: DetectorBackbone,
@@ -216,29 +250,20 @@ class BackboneWithFPN(nn.Module):
         extra_blocks: Optional[ExtraFPNBlock] = None,
         norm_layer: Optional[Callable[..., nn.Module]] = nn.BatchNorm2d,
     ) -> None:
-        super().__init__()
-        self.backbone = backbone
-        self.size = self.backbone.size
-        self.fpn = FeaturePyramidNetwork(
-            in_channels_list=self.backbone.return_channels,
+        super().__init__(
+            in_channels_list=backbone.return_channels,
             out_channels=out_channels,
             extra_blocks=extra_blocks,
             norm_layer=norm_layer,
         )
-
         self.out_channels = out_channels
-
-    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
-        out: dict[str, torch.Tensor] = self.backbone.detection_features(x)
-        out = self.fpn(out)
-        return out
 
 
 # Code adapted from https://github.com/fizyr-forks/torchvision/blob/vitdet2/torchvision/ops/feature_pyramid_network.py
 # Reference license: BSD 3-Clause
 
 
-class BackboneWithSimpleFPN(nn.Module):
+class SimpleFPN(nn.Module):
     def __init__(
         self,
         backbone: DetectorBackbone,
@@ -248,35 +273,9 @@ class BackboneWithSimpleFPN(nn.Module):
         norm_layer: Callable[..., nn.Module] = nn.BatchNorm2d,
     ) -> None:
         super().__init__()
-        self.backbone = backbone
-        self.size = self.backbone.size
-        self.fpn = SimpleFeaturePyramidNetwork(
-            in_channels=self.backbone.return_channels[-1],
-            out_channels=out_channels,
-            norm_layer=norm_layer,
-            extra_blocks=extra_blocks,
-            num_stages=num_stages,
-        )
+        in_channels = backbone.return_channels[-1]
+        self.in_stage = backbone.return_stages[-1]
 
-        self.out_channels = out_channels
-
-    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
-        out: dict[str, torch.Tensor] = self.backbone.detection_features(x)
-        x = out[self.backbone.return_stages[-1]]
-        out = self.fpn(x)
-        return out
-
-
-class SimpleFeaturePyramidNetwork(nn.Module):
-    def __init__(
-        self,
-        in_channels: int,
-        out_channels: int,
-        norm_layer: Callable[..., nn.Module],
-        extra_blocks: Optional[ExtraFPNBlock] = None,
-        num_stages: int = 4,
-    ):
-        super().__init__()
         self.blocks = nn.ModuleList()
         for block_index in range(4 - num_stages, 4):
             layers = []
@@ -338,8 +337,10 @@ class SimpleFeaturePyramidNetwork(nn.Module):
                 raise TypeError(f"extra_blocks should be of type ExtraFPNBlock not {type(extra_blocks)}")
 
         self.extra_blocks = extra_blocks
+        self.out_channels = out_channels
 
-    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+    def forward(self, features: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        x = features[self.in_stage]
         results: list[torch.Tensor] = []
         names: list[str] = []
         for idx, block in enumerate(self.blocks):

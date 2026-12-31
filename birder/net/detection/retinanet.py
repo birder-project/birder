@@ -25,12 +25,13 @@ from torchvision.ops.feature_pyramid_network import LastLevelP6P7
 from birder.layers import LayerNorm2d
 from birder.model_registry import registry
 from birder.net.base import DetectorBackbone
+from birder.net.detection.base import FPN
 from birder.net.detection.base import AnchorGenerator
-from birder.net.detection.base import BackboneWithFPN
-from birder.net.detection.base import BackboneWithSimpleFPN
 from birder.net.detection.base import BoxCoder
 from birder.net.detection.base import DetectionBaseNet
+from birder.net.detection.base import ImageList
 from birder.net.detection.base import Matcher
+from birder.net.detection.base import SimpleFPN
 from birder.net.detection.base import clip_boxes_to_image
 from birder.net.detection.base import upcast_reduced_precision
 from birder.ops.soft_nms import SoftNMS
@@ -61,7 +62,7 @@ class RetinaNetClassificationHead(nn.Module):
 
         self.conv = nn.Sequential(*conv)
 
-        # Weights initialization
+        # Weight initialization
         for layer in self.conv.modules():
             if isinstance(layer, nn.Conv2d):
                 nn.init.normal_(layer.weight, std=0.01)
@@ -70,7 +71,7 @@ class RetinaNetClassificationHead(nn.Module):
 
         self.cls_logits = nn.Conv2d(in_channels, num_anchors * num_classes, kernel_size=3, stride=1, padding=1)
 
-        # Weights initialization
+        # Weight initialization
         nn.init.normal_(self.cls_logits.weight, std=0.01)
         nn.init.constant_(self.cls_logits.bias, -math.log((1 - prior_probability) / prior_probability))
 
@@ -157,7 +158,7 @@ class RetinaNetRegressionHead(nn.Module):
 
         self.box_coder = BoxCoder(weights=(1.0, 1.0, 1.0, 1.0))
 
-        # Weights initialization
+        # Weight initialization
         for layer in self.conv.modules():
             if isinstance(layer, nn.Conv2d):
                 nn.init.normal_(layer.weight, std=0.01)
@@ -298,7 +299,7 @@ class RetinaNet(DetectionBaseNet):
         num_backbone_stages = len(self.backbone.return_stages)
 
         if feature_pyramid_type == "fpn":
-            feature_pyramid: Callable[..., nn.Module] = partial(BackboneWithFPN, norm_layer=None)
+            feature_pyramid: Callable[..., nn.Module] = partial(FPN, norm_layer=None)
             extra_blocks = LastLevelP6P7(self.backbone.return_channels[-1], fpn_width)
 
             stem_stride = getattr(self.backbone, "stem_stride", None)
@@ -311,11 +312,7 @@ class RetinaNet(DetectionBaseNet):
 
         elif feature_pyramid_type == "sfp":
             num_sfp_stages = 3
-            feature_pyramid = partial(
-                BackboneWithSimpleFPN,
-                num_stages=num_sfp_stages,
-                norm_layer=partial(LayerNorm2d, eps=1e-6),
-            )
+            feature_pyramid = partial(SimpleFPN, num_stages=num_sfp_stages, norm_layer=partial(LayerNorm2d, eps=1e-6))
             extra_blocks = LastLevelP6P7(fpn_width, fpn_width)
 
             # The first of the three Simple-FPN levels upsamples the final backbone feature by two
@@ -325,18 +322,14 @@ class RetinaNet(DetectionBaseNet):
         else:
             raise ValueError(f"Unknown feature_pyramid_type '{feature_pyramid_type}'")
 
-        self.backbone_with_fpn = feature_pyramid(
-            self.backbone,
-            fpn_width,
-            extra_blocks=extra_blocks,
-        )
+        self.fpn = feature_pyramid(self.backbone, fpn_width, extra_blocks=extra_blocks)
 
         anchor_sizes = [[x, int(x * 2 ** (1.0 / 3)), int(x * 2 ** (2.0 / 3))] for x in anchor_base_sizes]
         aspect_ratios = [[0.5, 1.0, 2.0]] * len(anchor_sizes)
         self.anchor_generator = AnchorGenerator(anchor_sizes, aspect_ratios)
 
         self.head = RetinaNetHead(
-            self.backbone_with_fpn.out_channels,
+            self.fpn.out_channels,
             self.anchor_generator.num_anchors_per_location()[0],
             self.num_classes,
             norm_layer=partial(nn.GroupNorm, 32),
@@ -353,7 +346,7 @@ class RetinaNet(DetectionBaseNet):
 
         norm_layer = self.head.norm_layer
         self.head.classification_head = RetinaNetClassificationHead(
-            self.backbone_with_fpn.out_channels,
+            self.fpn.out_channels,
             self.anchor_generator.num_anchors_per_location()[0],
             self.num_classes,
             norm_layer=norm_layer,
@@ -465,24 +458,21 @@ class RetinaNet(DetectionBaseNet):
 
         return detections
 
-    def forward_net(self, x: torch.Tensor) -> tuple[list[torch.Tensor], dict[str, torch.Tensor]]:
-        features: dict[str, torch.Tensor] = self.backbone_with_fpn(x)
+    def forward_net(self, features: dict[str, torch.Tensor]) -> tuple[list[torch.Tensor], dict[str, torch.Tensor]]:
+        features = self.fpn(features)
         feature_list = list(features.values())
         head_outputs = self.head(feature_list)
 
         return (feature_list, head_outputs)
 
-    def forward(
+    def forward_from_features(
         self,
-        x: torch.Tensor,
+        features: dict[str, torch.Tensor],
+        images: ImageList,
         targets: Optional[list[dict[str, torch.Tensor]]] = None,
         masks: Optional[torch.Tensor] = None,
-        image_sizes: Optional[list[tuple[int, int]]] = None,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        self._input_check(targets)
-        images = self._to_img_list(x, image_sizes)
-
-        feature_list, head_outputs = self.forward_net(x)
+        feature_list, head_outputs = self.forward_net(features)
         anchors = self.anchor_generator(images, feature_list)
 
         losses: dict[str, torch.Tensor] = {}

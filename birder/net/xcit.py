@@ -334,7 +334,7 @@ class XCiT(DetectorBackbone, PreTrainEncoder, MaskedTokenRetentionMixin):
         self.stem_width = embed_dim
         self.feature_dim = embed_dim
 
-        # Weights initialization
+        # Weight initialization
         nn.init.trunc_normal_(self.cls_token, std=0.02)
         for m in self.modules():
             if isinstance(m, nn.Linear):

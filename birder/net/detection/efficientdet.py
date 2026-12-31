@@ -429,7 +429,7 @@ class BiFpn(nn.Module):
             self.cells.append(fpn_layer)
             fpn_combine_channels = fpn_combine_channels[-num_levels::]
 
-        # Weights initialization
+        # Weight initialization
         for module in self.modules():
             if isinstance(module, nn.Conv2d):
                 receptive_field_size = module.weight[0, 0].numel()
@@ -502,7 +502,7 @@ class HeadNet(nn.Module):
             nn.Conv2d(fpn_channels, num_outputs * num_anchors, kernel_size=(1, 1), stride=(1, 1), padding=(0, 0)),
         )
 
-        # Weights initialization
+        # Weight initialization
         for module in self.modules():
             if isinstance(module, nn.Conv2d):
                 receptive_field_size = module.weight[0, 0].numel()
@@ -816,8 +816,7 @@ class EfficientDet(DetectionBaseNet):
 
         return detections
 
-    def forward_net(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]:
-        features: dict[str, torch.Tensor] = self.backbone.detection_features(x)
+    def forward_net(self, features: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]:
         feature_list = list(features.values())
         feature_list = self.bifpn(feature_list)
         cls_logits = self.class_net(feature_list)
@@ -825,17 +824,14 @@ class EfficientDet(DetectionBaseNet):
 
         return (cls_logits, box_output, feature_list)
 
-    def forward(
+    def forward_from_features(
         self,
-        x: torch.Tensor,
+        features: dict[str, torch.Tensor],
+        images: ImageList,
         targets: Optional[list[dict[str, torch.Tensor]]] = None,
         masks: Optional[torch.Tensor] = None,
-        image_sizes: Optional[list[tuple[int, int]]] = None,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        self._input_check(targets)
-        images = self._to_img_list(x, image_sizes)
-
-        cls_logits, box_output, feature_list = self.forward_net(x)
+        cls_logits, box_output, feature_list = self.forward_net(features)
         anchors = self.anchor_generator(images, feature_list)
 
         losses: dict[str, torch.Tensor] = {}

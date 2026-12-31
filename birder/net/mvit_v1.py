@@ -334,7 +334,7 @@ class MViT_v1(DetectorBackbone):
         self.stem_width = embed_dims[0]
         self.feature_dim = embed_dims[-1]
 
-        # Weights initialization
+        # Weight initialization
         nn.init.trunc_normal_(self.cls_token, std=0.02)
         nn.init.trunc_normal_(self.pos_embedding, std=0.02)
         for m in self.modules():

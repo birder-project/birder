@@ -4,7 +4,7 @@ black~=26.12.0
 build~=1.6.0
 bumpver~=2026.1132
 # captum~=0.9.0
-coverage~=7.18.0
+coverage~=7.18.1
 debugpy
 # executorch~=1.6.0
 flake8-pep585~=0.1.7

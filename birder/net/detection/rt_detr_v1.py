@@ -28,6 +28,7 @@ from birder.net.base import DetectorBackbone
 from birder.net.base import pos_embedding_sin_cos_2d
 from birder.net.base import reparameterize_available
 from birder.net.detection.base import DetectionBaseNet
+from birder.net.detection.base import ImageList
 from birder.net.detection.base import aligned_box_iou
 from birder.net.detection.base import aligned_generalized_box_iou
 from birder.net.detection.deformable_detr import DeformableTransformerDecoderLayer
@@ -526,7 +527,7 @@ class RT_DETRDecoder(nn.Module):
         self.use_cache = True
         self._anchor_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
-        # Weights initialization
+        # Weight initialization
         prior_prob = 0.01
         bias_value = -math.log((1 - prior_prob) / prior_prob)
         nn.init.xavier_uniform_(self.enc_output[0].weight)
@@ -1157,9 +1158,8 @@ class RT_DETR_v1(DetectionBaseNet):
         return (None, None, None, None)
 
     def forward_net(
-        self, x: torch.Tensor, masks: Optional[torch.Tensor]
+        self, features: dict[str, torch.Tensor], masks: Optional[torch.Tensor]
     ) -> tuple[list[torch.Tensor], Optional[list[torch.Tensor]]]:
-        features: dict[str, torch.Tensor] = self.backbone.detection_features(x)
         feature_list = list(features.values())
 
         mask_list: Optional[list[torch.Tensor]] = None
@@ -1173,17 +1173,14 @@ class RT_DETR_v1(DetectionBaseNet):
 
         return (encoder_features, mask_list)
 
-    def forward(
+    def forward_from_features(
         self,
-        x: torch.Tensor,
+        features: dict[str, torch.Tensor],
+        images: ImageList,
         targets: Optional[list[dict[str, torch.Tensor]]] = None,
         masks: Optional[torch.Tensor] = None,
-        image_sizes: Optional[list[tuple[int, int]]] = None,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        self._input_check(targets)
-        images = self._to_img_list(x, image_sizes)
-
-        encoder_features, mask_list = self.forward_net(x, masks)
+        encoder_features, mask_list = self.forward_net(features, masks)
 
         # Prepare spatial shapes and level start index
         spatial_shapes: list[list[int]] = []

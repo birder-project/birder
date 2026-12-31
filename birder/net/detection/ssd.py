@@ -224,7 +224,7 @@ class SSDClassificationHead(SSDScoringHead):
                 nn.Conv2d(channels, num_classes * anchors, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
             )
 
-        # Weights initialization
+        # Weight initialization
         for layer in cls_logits.modules():
             if isinstance(layer, nn.Conv2d):
                 nn.init.xavier_uniform_(layer.weight)
@@ -240,7 +240,7 @@ class SSDRegressionHead(SSDScoringHead):
         for channels, anchors in zip(in_channels, num_anchors, strict=True):
             bbox_reg.append(nn.Conv2d(channels, 4 * anchors, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1)))
 
-        # Weights initialization
+        # Weight initialization
         for layer in bbox_reg.modules():
             if isinstance(layer, nn.Conv2d):
                 nn.init.xavier_uniform_(layer.weight)
@@ -493,8 +493,7 @@ class SSD(DetectionBaseNet):
 
         return detections
 
-    def forward_net(self, x: torch.Tensor) -> tuple[list[torch.Tensor], dict[str, torch.Tensor]]:
-        features = self.backbone.detection_features(x)
+    def forward_net(self, features: dict[str, torch.Tensor]) -> tuple[list[torch.Tensor], dict[str, torch.Tensor]]:
         feature_list = list(features.values())
         for extra_block in self.extra_blocks:
             feature_list.append(extra_block(feature_list[-1]))
@@ -503,17 +502,14 @@ class SSD(DetectionBaseNet):
 
         return (feature_list, head_outputs)
 
-    def forward(
+    def forward_from_features(
         self,
-        x: torch.Tensor,
+        features: dict[str, torch.Tensor],
+        images: ImageList,
         targets: Optional[list[dict[str, torch.Tensor]]] = None,
         masks: Optional[torch.Tensor] = None,
-        image_sizes: Optional[list[tuple[int, int]]] = None,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        self._input_check(targets)
-        images = self._to_img_list(x, image_sizes)
-
-        feature_list, head_outputs = self.forward_net(x)
+        feature_list, head_outputs = self.forward_net(features)
         anchors = self.anchor_generator(images, feature_list)
 
         losses = {}

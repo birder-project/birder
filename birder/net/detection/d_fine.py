@@ -36,6 +36,7 @@ from birder.model_registry import registry
 from birder.net.base import DetectorBackbone
 from birder.net.base import reparameterize_available
 from birder.net.detection.base import DetectionBaseNet
+from birder.net.detection.base import ImageList
 from birder.net.detection.base import aligned_box_iou
 from birder.net.detection.base import aligned_generalized_box_iou
 from birder.net.detection.deformable_detr import inverse_sigmoid
@@ -288,7 +289,7 @@ class TargetGate(nn.Module):
         self.gate = nn.Linear(2 * d_model, 2 * d_model)
         self.norm = nn.LayerNorm(d_model)
 
-        # Weights initialization
+        # Weight initialization
         nn.init.zeros_(self.gate.weight)
         nn.init.zeros_(self.gate.bias)
 
@@ -324,7 +325,7 @@ class TransformerDecoderLayer(nn.Module):
         self.activation = nn.ReLU()
         self.dropout = nn.Dropout(dropout)
 
-        # Weights initialization
+        # Weight initialization
         nn.init.xavier_uniform_(self.linear1.weight)
         nn.init.xavier_uniform_(self.linear2.weight)
 
@@ -387,7 +388,7 @@ class LQE(nn.Module):
         self.topk = topk
         self.reg_conf = MLP(4 * (topk + 1), [hidden_dim, 1], activation_layer=nn.ReLU)
 
-        # Weights initialization
+        # Weight initialization
         nn.init.zeros_(self.reg_conf[-2].weight)
         nn.init.zeros_(self.reg_conf[-2].bias)
 
@@ -1398,28 +1399,29 @@ class D_FINE(DetectionBaseNet):
         return detections
 
     def forward_net(
-        self, x: torch.Tensor, masks: Optional[torch.Tensor]
+        self, features: dict[str, torch.Tensor], masks: Optional[torch.Tensor]
     ) -> tuple[list[torch.Tensor], Optional[list[torch.Tensor]]]:
-        features = list(self.backbone.detection_features(x).values())
+        feature_list = list(features.values())
+
         mask_list: Optional[list[torch.Tensor]] = None
         if masks is not None:
             mask_list = []
-            for feature in features:
-                mask = F.interpolate(masks[None].float(), size=feature.shape[-2:], mode="nearest").to(torch.bool)[0]
-                mask_list.append(mask)
+            for feat in feature_list:
+                m = F.interpolate(masks[None].float(), size=feat.shape[-2:], mode="nearest").to(torch.bool)[0]
+                mask_list.append(m)
 
-        return (self.encoder(features, mask_list), mask_list)
+        encoder_features = self.encoder(feature_list, masks=mask_list)
 
-    def forward(
+        return (encoder_features, mask_list)
+
+    def forward_from_features(
         self,
-        x: torch.Tensor,
+        features: dict[str, torch.Tensor],
+        images: ImageList,
         targets: Optional[list[dict[str, torch.Tensor]]] = None,
         masks: Optional[torch.Tensor] = None,
-        image_sizes: Optional[list[tuple[int, int]]] = None,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        self._input_check(targets)
-        images = self._to_img_list(x, image_sizes)
-        encoder_features, mask_list = self.forward_net(x, masks)
+        encoder_features, mask_list = self.forward_net(features, masks)
 
         detections: list[dict[str, torch.Tensor]] = []
         losses: dict[str, torch.Tensor] = {}

@@ -31,6 +31,7 @@ from birder.layers import LayerNorm2d
 from birder.model_registry import registry
 from birder.net.base import DetectorBackbone
 from birder.net.detection.base import DetectionBaseNet
+from birder.net.detection.base import ImageList
 from birder.net.detection.base import aligned_generalized_box_iou
 from birder.net.detection.base import upcast_reduced_precision
 from birder.net.detection.deformable_detr import inverse_sigmoid
@@ -614,7 +615,7 @@ class Plain_DETR(DetectionBaseNet):
         if self.export_mode is False:
             self.forward = torch.compiler.disable(recursive=False)(self.forward)  # type: ignore[method-assign]
 
-        # Weights initialization
+        # Weight initialization
         prior_prob = 0.01
         bias_value = -math.log((1 - prior_prob) / prior_prob)
         for class_embed in self.class_embed:
@@ -815,8 +816,9 @@ class Plain_DETR(DetectionBaseNet):
 
         return detections
 
-    def forward_net(self, x: torch.Tensor, masks: Optional[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-        features: dict[str, torch.Tensor] = self.backbone.detection_features(x)
+    def forward_net(
+        self, features: dict[str, torch.Tensor], masks: Optional[torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         src = features[self.backbone.return_stages[-1]]
         src = self.backbone_upsample(src)
         src = self.input_proj(src)
@@ -906,17 +908,14 @@ class Plain_DETR(DetectionBaseNet):
 
         return (outputs_class, outputs_coord)
 
-    def forward(
+    def forward_from_features(
         self,
-        x: torch.Tensor,
+        features: dict[str, torch.Tensor],
+        images: ImageList,
         targets: Optional[list[dict[str, torch.Tensor]]] = None,
         masks: Optional[torch.Tensor] = None,
-        image_sizes: Optional[list[tuple[int, int]]] = None,
     ) -> tuple[list[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
-        self._input_check(targets)
-        images = self._to_img_list(x, image_sizes)
-
-        outputs_class, outputs_coord = self.forward_net(x, masks)
+        outputs_class, outputs_coord = self.forward_net(features, masks)
 
         losses = {}
         detections: list[dict[str, torch.Tensor]] = []

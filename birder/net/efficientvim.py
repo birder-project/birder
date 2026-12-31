@@ -108,7 +108,7 @@ class Conv2dNorm(nn.Module):
         )
         self.norm = nn.BatchNorm2d(out_channels)
 
-        # Weights initialization
+        # Weight initialization
         if zero_bn_init is True:
             nn.init.zeros_(self.norm.weight)
         else:

@@ -40,7 +40,7 @@ class EVA(MIMBaseNet):
         self.mask_token = nn.Parameter(torch.zeros(1, 1, 1, self.encoder.stem_width))
         self.predictor = nn.Linear(self.encoder.feature_dim, teacher_dim)
 
-        # Weights initialization
+        # Weight initialization
         nn.init.trunc_normal_(self.mask_token, mean=0.0, std=0.02)
         nn.init.trunc_normal_(self.predictor.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.predictor.bias)
